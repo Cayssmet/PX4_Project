@@ -9,7 +9,7 @@
   2. 解锁状态、导航模式
   3. 姿态是否水平（roll / pitch，判据 ±0.6°）
   4. EKF 各创新比（vel / pos_horiz / mag / hagl，门限 1.0）
-  5. 磁强 |B| 与拟合参考值的偏差
+  5. 磁强 |B|（原始值含硬磁偏移，须扣掉 CAL_MAG0_*OFF 后与地磁总量比较）
   6. 光流 / 测距 / 气压传感器是否在发布
   7. RC 通道与当前飞行模式槽位
   8. 电机输出是否为零（装桨后必须确认）
@@ -37,13 +37,40 @@ EXPECT_PARAMS = {
     "MAV_1_CONFIG": 102,
     "MAV_2_CONFIG": 103,
     "SER_TEL2_BAUD": 115200,
+    "COM_OBL_RC_ACT": 4,    # offboard 失联 → Land（EV 掉线后 Position 无意义）
+    # COM_RC_OVERRIDE 在下面单独查（要解释 bit1 的含义，避免重复计数）
 }
 
-MODE_NAMES = {
+# COM_FLTMODE<n> 的取值（src/modules/commander/commander_params.c）
+FLIGHT_MODES = {
     -1: "未分配", 0: "Manual", 1: "Altitude", 2: "Position", 3: "Mission",
     4: "Hold", 5: "Return", 6: "Acro", 7: "Offboard", 8: "Stabilized",
-    10: "Takeoff", 11: "Land", 18: "Land(descend)", 12: "Descend",
+    9: "Rattitude", 10: "Takeoff", 11: "Land", 12: "Follow Me",
 }
+
+# PX4 的 HEARTBEAT.custom_mode 不是 nav_state，而是 PX4 自定义编码：
+#   main_mode = (custom_mode >> 16) & 0xFF，sub_mode = (custom_mode >> 24) & 0xFF
+# 枚举见 src/modules/commander/px4_custom_mode.h（注意它与 COM_FLTMODE* 那套取值不同！）
+MAIN_MODES = {
+    1: "Manual", 2: "Altitude", 3: "Position", 4: "Auto",
+    5: "Acro", 6: "Offboard", 7: "Stabilized", 8: "Rattitude",
+}
+SUB_MODES_AUTO = {
+    1: "Ready", 2: "Takeoff", 3: "Loiter", 4: "Mission", 5: "RTL",
+    6: "Land", 7: "RTGS", 8: "Follow Target", 9: "Precland", 10: "VTOL Takeoff",
+}
+
+
+def decode_custom_mode(cm):
+    """把 PX4 的 custom_mode 解成可读模式名（不要当 nav_state 用）。"""
+    if cm is None or cm < 0:
+        return "?"
+    main = (int(cm) >> 16) & 0xFF
+    sub = (int(cm) >> 24) & 0xFF
+    name = MAIN_MODES.get(main, "main=%d" % main)
+    if main == 4 and sub:
+        return "Auto:%s" % SUB_MODES_AUTO.get(sub, "sub=%d" % sub)
+    return name
 
 results = []   # (level, name, ok, detail)  level: OK / WARN / FAIL
 
@@ -91,6 +118,16 @@ def main():
     # 让 SCALED_IMU 上来（拿原始磁强）
     conn.mav.command_long_send(ts, tc, 511, 0, 26, 100000, 0, 0, 0, 0, 0)
 
+    # ★ 坑：SCALED_IMU 的磁场是**未校准的原始值**，里面含着机身硬磁偏移（螺丝/铁件）。
+    #   拿它直接和地磁总量 0.49 G 比会误报"干扰 2 倍"。校准公式是
+    #   calibrated = R * (raw - off) .* scale（R 是旋转，不改变模长），所以
+    #   |raw - off| 才是可以和地磁总量比较的量。off 从 CAL_MAG0_*OFF 读。
+    mag_off = []
+    for _name in ("CAL_MAG0_XOFF", "CAL_MAG0_YOFF", "CAL_MAG0_ZOFF"):
+        _v = read_param(conn, ts, tc, _name)
+        mag_off.append(0.0 if _v is None else float(_v))
+    print("[--] 硬磁偏移 CAL_MAG0_*OFF = (%.4f, %.4f, %.4f) G\n" % tuple(mag_off))
+
     att = []
     est = []
     vs = None
@@ -128,7 +165,8 @@ def main():
             act = msg
         elif t == "SCALED_IMU":
             if msg.xmag or msg.ymag or msg.zmag:
-                mag_raw.append(math.sqrt(msg.xmag ** 2 + msg.ymag ** 2 + msg.zmag ** 2) / 1000.0)
+                # 保留三分量（单位 G），后面要减硬磁偏移
+                mag_raw.append((msg.xmag / 1000.0, msg.ymag / 1000.0, msg.zmag / 1000.0))
         elif t == "OPTICAL_FLOW":
             flow_seen = True
         elif t == "DISTANCE_SENSOR":
@@ -141,9 +179,9 @@ def main():
     armed = bool(vs.base_mode & 128) if vs else None
     nav = vs.custom_mode if vs else -1
     add("OK", "未解锁", armed is False, "已解锁！" if armed else "Disarmed")
-    print("[%s] 解锁状态：%s，导航模式：%s(%s)"
+    print("[%s] 解锁状态：%s，导航模式：%s(0x%08X)"
           % ("OK" if armed is False else "WARN", "Armed" if armed else "Disarmed",
-             MODE_NAMES.get(nav, "?"), nav))
+             decode_custom_mode(nav), nav))
 
     # --- 姿态水平 ---
     if att:
@@ -171,14 +209,22 @@ def main():
 
     # --- 磁强 ---
     if mag_raw:
-        mn, mx = min(mag_raw), max(mag_raw)
-        mean = sum(mag_raw) / len(mag_raw)
-        print("[--] 磁强 |B|：min %.3f / mean %.3f / max %.3f G  (上海地磁总量约 0.49 G)"
-              % (mn, mean, mx))
-        # 只提示不阻塞：不同场地环境磁场不同
-        ratio = mean / 0.49
-        add("WARN" if ratio > 1.6 else "OK", "磁强量级", ratio <= 1.6,
-            "|B|=%.3f G，参考值 %.2f 倍" % (mean, ratio))
+        raw_mag = [math.sqrt(x * x + y * y + z * z) for x, y, z in mag_raw]
+        # 扣掉硬磁偏移后的模长 ≈ 校准后车身磁场模长（旋转不改变模长）
+        cor_mag = [math.sqrt((x - mag_off[0]) ** 2 + (y - mag_off[1]) ** 2 + (z - mag_off[2]) ** 2)
+                   for x, y, z in mag_raw]
+        print("[--] 原始 |B|：min %.3f / mean %.3f / max %.3f G"
+              % (min(raw_mag), sum(raw_mag) / len(raw_mag), max(raw_mag)))
+        cmean = sum(cor_mag) / len(cor_mag)
+        print("[--] 扣硬磁后 |B|：min %.3f / mean %.3f / max %.3f G  (上海地磁总量约 0.49 G)"
+              % (min(cor_mag), cmean, max(cor_mag)))
+        # 扣除硬磁后仍显著偏离 ⇒ 标定过期（结构里换了铁磁件）或附近有强干扰源
+        ratio = cmean / 0.49
+        add("WARN" if (ratio > 1.8 or ratio < 0.6) else "OK", "磁强量级", 0.6 <= ratio <= 1.8,
+            "扣除硬磁后 |B|=%.3f G，参考值 %.2f 倍" % (cmean, ratio))
+        spread = max(raw_mag) - min(raw_mag)
+        add("WARN" if spread > 0.15 else "OK", "磁强稳定性", spread <= 0.15,
+            "原始 |B| 极差 %.3f G" % spread)
 
     # --- 传感器 ---
     # 注意：Onboard 模式的 MAVLink 流表里没有 OPTICAL_FLOW 消息，这里收不到不代表光流坏了。
@@ -218,9 +264,12 @@ def main():
     # --- RC 与模式槽位 ---
     if rc:
         ch5 = rc.chan5_raw
-        dist = (ch5 - 172) / (1811 - 172)   # 归一化到 0..1 粗估
         slot = 1 if ch5 < 1500 else 6
-        print("[--] RC ch5=%d -> 槽 %d = %s" % (ch5, slot, MODE_NAMES.get(1 if slot == 1 else 2, "?")))
+        # 槽位→模式名要从 COM_FLTMODE<n> 读，不能猜
+        fmod = read_param(conn, ts, tc, "COM_FLTMODE%d" % slot)
+        fname = FLIGHT_MODES.get(int(fmod), "?") if fmod is not None else "读取失败"
+        print("[--] RC ch5=%d -> 槽 %d = COM_FLTMODE%d = %s(%s)"
+              % (ch5, slot, slot, fname, fmod))
         print("[--] RC 各通道：%s" % ", ".join("ch%d=%d" % (i + 1, v) for i, v in
                                               enumerate([rc.chan1_raw, rc.chan2_raw, rc.chan3_raw,
                                                          rc.chan4_raw, rc.chan5_raw, rc.chan6_raw,

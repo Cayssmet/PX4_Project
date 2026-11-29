@@ -30,7 +30,7 @@ def q2euler(q):
 def interp_on(data, ts, tb, key, nan_ok=True):
     if data is None or key not in data:
         return np.full(len(ts), np.nan)
-    t = (data["timestamp"] - tb) / 1e6
+    t = (np.asarray(data["timestamp"], dtype=np.float64) - float(tb)) / 1e6
     v = np.asarray(data[key], dtype=float)
     if len(t) < 2:
         return np.full(len(ts), v[0] if len(v) else np.nan)
@@ -58,23 +58,23 @@ def main():
         print("=== nav_state / arming 切换 ===")
         for i in range(1, len(st["timestamp"])):
             if st["nav_state"][i] != st["nav_state"][i - 1] or st["arming_state"][i] != st["arming_state"][i - 1]:
-                print(f"  t={(st['timestamp'][i]-tb)/1e6:7.2f}s  nav={int(st['nav_state'][i])}  armed={int(st['arming_state'][i])}  preflight_ok={int(st['pre_flight_checks_pass'][i])}")
+                print(f"  t={(float(st['timestamp'][i])-float(tb))/1e6:7.2f}s  nav={int(st['nav_state'][i])}  armed={int(st['arming_state'][i])}  preflight_ok={int(st['pre_flight_checks_pass'][i])}")
         print("=== 起降检测切换 ===")
         for i in range(1, len(ld["timestamp"])):
             if ld["landed"][i] != ld["landed"][i - 1]:
-                print(f"  t={(ld['timestamp'][i]-tb)/1e6:7.2f}s  landed={int(ld['landed'][i])}  maybe={int(ld['maybe_landed'][i])}  at_rest={int(ld['at_rest'][i])}  ground_contact={int(ld['ground_contact'][i])}")
-        print(f"  首帧: t={(ld['timestamp'][0]-tb)/1e6:.2f}s landed={int(ld['landed'][0])}")
+                print(f"  t={(float(ld['timestamp'][i])-float(tb))/1e6:7.2f}s  landed={int(ld['landed'][i])}  maybe={int(ld['maybe_landed'][i])}  at_rest={int(ld['at_rest'][i])}  ground_contact={int(ld['ground_contact'][i])}")
+        print(f"  首帧: t={(float(ld['timestamp'][0])-float(tb))/1e6:.2f}s landed={int(ld['landed'][0])}")
         print("=== yaw 重置 ===")
         rc = lp["heading_reset_counter"]
         for i in range(1, len(rc)):
             if rc[i] != rc[i - 1]:
-                print(f"  t={(lp['timestamp'][i]-tb)/1e6:7.2f}s  reset#{int(rc[i])} delta_heading={np.degrees(lp['delta_heading'][i]):.1f}deg")
+                print(f"  t={(float(lp['timestamp'][i])-float(tb))/1e6:7.2f}s  reset#{int(rc[i])} delta_heading={np.degrees(lp['delta_heading'][i]):.1f}deg")
         print("=== 位置/速度重置 ===")
         for key in ["xy_reset_counter", "vxy_reset_counter", "z_reset_counter", "dist_bottom_reset_counter"]:
             rc = lp[key]
             for i in range(1, len(rc)):
                 if rc[i] != rc[i - 1]:
-                    print(f"  t={(lp['timestamp'][i]-tb)/1e6:7.2f}s  {key}={int(rc[i])}")
+                    print(f"  t={(float(lp['timestamp'][i])-float(tb))/1e6:7.2f}s  {key}={int(rc[i])}")
         return
 
     t0 = args.t0

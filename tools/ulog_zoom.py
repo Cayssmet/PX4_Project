@@ -26,7 +26,7 @@ def q2euler(q):
 def ip(d, ts, tb, key):
     if d is None or key not in d:
         return np.full(len(ts), np.nan)
-    return np.interp(ts, (d["timestamp"] - tb) / 1e6, np.asarray(d[key], float))
+    return np.interp(ts, (np.asarray(d["timestamp"], dtype=np.float64) - float(tb)) / 1e6, np.asarray(d[key], float))
 
 
 def main():
