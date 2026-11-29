@@ -181,19 +181,28 @@ def main():
             "|B|=%.3f G，参考值 %.2f 倍" % (mean, ratio))
 
     # --- 传感器 ---
-    add("WARN", "光流", flow_seen, "未见 OPTICAL_FLOW")
+    # 注意：Onboard 模式的 MAVLink 流表里没有 OPTICAL_FLOW 消息，这里收不到不代表光流坏了。
+    # 光流是否存活要用 uORB 确认（脚本外单独跑 listener sensor_optical_flow）。
+    print("[--] 测距：%s（MAVLink DISTANCE_SENSOR）" % ("在发布" if rng_seen else "未见"))
+    print("[--] 光流：MAVLink 流表无 OPTICAL_FLOW 消息，需用 uORB 确认（不算告警）")
     add("WARN", "测距", rng_seen, "未见 DISTANCE_SENSOR")
-    print("[%s] 光流：%s   测距：%s"
-          % ("OK" if flow_seen and rng_seen else "WARN",
-             "在发布" if flow_seen else "无", "在发布" if rng_seen else "无"))
 
-    # --- 电池 ---
-    if bat:
-        volts = bat.voltages[0] / 1000.0 if bat.voltages else 0
-        print("[--] 电池：%.2f V  剩余 %d%%（无电源模块时剩余电量是哨兵值，不可信）"
-              % (volts, bat.battery_remaining))
-        if volts < 60:
-            add("WARN", "电压", False, "%.1f V 偏低" % volts)
+    # --- 电池（4S：满 16.8 V，空 14.0 V） ---
+    # 65535 (0xFFFF) 是 MAVLink 的“未知”哨兵值，绝不能当成 65.5 V 处理。
+    if bat is None:
+        add("WARN", "电池", False, "10 s 内未收到 BATTERY_STATUS")
+    else:
+        mv = bat.voltages[0] if bat.voltages else 0
+        if mv == 65535 or mv <= 0 or bat.battery_remaining < 0:
+            print("[FAIL] 电池：监视器无读数 (voltage=%d, remaining=%d%%)"
+                  " —— 电池未接通/未上电" % (mv, bat.battery_remaining))
+            add("FAIL", "电池", False, "电池未接通，无法起飞")
+        else:
+            volts = mv / 1000.0
+            per_cell = volts / 4.0
+            print("[%s] 电池：%.2f V = %.2f V/节  (4S：低于 14.4 V 告警)"
+                  % ("OK" if per_cell >= 3.6 else "WARN", volts, per_cell))
+            add("WARN", "电压", per_cell >= 3.6, "%.2f V/节" % per_cell)
 
     # --- 电机输出（装桨后必须为零） ---
     if act:
@@ -233,6 +242,21 @@ def main():
         if not same:
             add("FAIL" if name == "COM_MOT_TEST_EN" else "WARN", "参数 " + name,
                 False, "%s != %s" % (got, want))
+
+    # --- offboard 安全位：COM_RC_OVERRIDE bit1 ---
+    # bit0 = 自动模式打杆夺回，bit1 = **offboard 模式打杆夺回**。出厂默认 1（只开 bit0），
+    # 也就是说进了 offboard 推摇杆完全没反应 —— 只有拨模式开关有用。
+    # 只要树莓派可能发设定点，就必须是 3。这里常读、只在不对时告警。
+    rc_ov = read_param(conn, ts, tc, "COM_RC_OVERRIDE")
+    if rc_ov is None:
+        add("WARN", "COM_RC_OVERRIDE", False, "读取失败")
+    else:
+        ok = int(rc_ov) & 0b10
+        print("    %-16s = %-10s 期望 含 bit1(值 3) %s"
+              % ("COM_RC_OVERRIDE", rc_ov, "OK" if ok else "<-- offboard 打杆夺回没开"))
+        if not ok:
+            add("WARN", "COM_RC_OVERRIDE", False,
+                "%s 缺 bit1：offboard 下推摇杆夺不回控制权，试 offboard 前改成 3" % rc_ov)
 
     # --- STATUSTEXT ---
     if texts:

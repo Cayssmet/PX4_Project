@@ -129,13 +129,55 @@ LANDED_STATE = {
 MAV_FRAME_LOCAL_NED = 1
 MAV_FRAME_LOCAL_OFFSET_NED = 7
 
+# ---------------------------------------------------------------------------
 # POSITION_TARGET_TYPEMASK
-POS_IGNORE = 1 << 0
-VEL_IGNORE = 1 << 1
-ACC_IGNORE = 1 << 2
-FORCE_IGNORE = 1 << 3
-YAW_IGNORE = 1 << 4
-YAW_RATE_IGNORE = 1 << 5
+# ---------------------------------------------------------------------------
+# ★★ 这个掩码是**一个字段一位**，不是几组连续位。权威定义（已用
+#    pymavlink v20.common 逐条对照）：X=1 Y=2 Z=4 VX=8 VY=16 VZ=32
+#    AX=64 AY=128 AZ=256、FORCE_SET=512、YAW=1024、YAW_RATE=2048。
+#
+# ★★ 历史事故（v3.1.0 ~ v3.3.2）：这里曾被写成「参数名 + 连续的 1<<0..1<<5」，
+#    于是「只控速度」算出的 mask = 1|4|8|16 = 29 = 0b11101，真实含义是
+#    X_IGNORE | Z_IGNORE | VX_IGNORE | VY_IGNORE ——
+#      · 水平速度指令被整个丢掉（VX/VY ignored）
+#      · Y 位置反而被当成控制目标（因为 Y_IGNORE 没置位），而我们发的是 0
+#      · 加速度三轴没忽略，等于给了一个 0 加速度目标
+#    一旦打开 enable_uplink+send_setpoint，飞机会「不理会左右前后指令、
+#    却拼命把 Y 拉到 0」——起飞即飞偏甚至翻转。
+#    这类错误编译期完全看不见，所以下面用数值断言把它钉死在测试里。
+X_IGNORE = 1
+Y_IGNORE = 2
+Z_IGNORE = 4
+VX_IGNORE = 8
+VY_IGNORE = 16
+VZ_IGNORE = 32
+AX_IGNORE = 64
+AY_IGNORE = 128
+AZ_IGNORE = 256
+FORCE_SET = 512            # 注意：bit9 是 FORCE_SET（把加速度当推力），不是 *IGNORE
+YAW_IGNORE = 1024
+YAW_RATE_IGNORE = 2048
+
+# 三轴打包（真正的含义是「三个轴都忽略」）
+POS_IGNORE = X_IGNORE | Y_IGNORE | Z_IGNORE            # 0x007
+VEL_IGNORE = VX_IGNORE | VY_IGNORE | VZ_IGNORE         # 0x038
+ACC_IGNORE = AX_IGNORE | AY_IGNORE | AZ_IGNORE         # 0x1C0
+
+#: 只控速度 + 偏航角速度，垂直速度也由我们给 —— offboard 速度模式的标准用法。
+#: = POS_IGNORE(0x007) | ACC_IGNORE(0x1C0) | YAW_IGNORE(0x400) = **0x05C7**
+VELOCITY_YAW_RATE_MASK = POS_IGNORE | ACC_IGNORE | YAW_IGNORE
+
+#: 只控速度 + 偏航角（不用 yaw_rate 时才用这条）= 0x0DC7
+VELOCITY_YAW_MASK = POS_IGNORE | ACC_IGNORE | YAW_RATE_IGNORE
+
+#: 混合：水平速度由我们给，**高度位置交给 PX4 自己的定高环**。
+#: X/Y 位置忽略、Z 位置生效；VX/VY 生效、VZ 忽略；加速度与偏航角忽略
+#: = 1|2|32|0x1C0|0x400 = **0x05E3**
+#: 依据：PX4 `mavlink_receiver.cpp` 的 `handle_message_set_position_target_local_ned`
+#: 是**逐轴**把 ignore 位翻成 NaN 的，所以「Z 用位置、XY 用速度」这种混合合法。
+VELOCITY_XY_POSITION_Z_MASK = (X_IGNORE | Y_IGNORE | VZ_IGNORE
+                               | ACC_IGNORE | YAW_IGNORE)
+
 
 # MAV_PARAM_TYPE
 MAV_PARAM_TYPE = {

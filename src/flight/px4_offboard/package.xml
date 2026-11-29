@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>px4_offboard</name>
-  <version>3.1.0</version>
+  <version>3.2.0</version>
   <description>
     树莓派 ↔ PX4 的 MAVLink 桥：零依赖 MAVLink 编解码、ENU/FLU ↔ NED/FRD 坐标换算、
     以及把飞控状态整理成 /flight/status 的只读节点。

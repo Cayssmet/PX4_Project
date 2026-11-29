@@ -1,5 +1,78 @@
 # 版本变更记录
 
+## v3.3.3 - 修掉一个「静默致命」的上行掩码错误
+
+`px4_offboard` 3.1.0 → **3.2.0**。这一轮是别人读代码报上来的三个问题 + 我自己复核后
+确认的两处，**其中第一个是真正的致命错误，而且它不会以任何形式报错**。
+
+### 🔴 `POSITION_TARGET_TYPEMASK` 六个常量整体写错（v3.1.0 起潜伏）
+
+`mavlink_codec.py` 里被写成「名字 + 连续的 `1<<0..1<<5`」，而 MAVLink 的真实定义是
+**一个字段一位**（X=1 Y=2 Z=4 VX=8 VY=16 VZ=32 AX=64 AY=128 AZ=256 FORCE_SET=512
+YAW=1024 YAW_RATE=2048，其中 bit9 是 `FORCE_SET` 而不是「忽略推力」）。
+
+于是「只控速度」算出来的 mask 是 `1|4|8|16 = 29 = 0b11101`，真实含义变成
+`X_IGNORE | Z_IGNORE | VX_IGNORE | VY_IGNORE`：
+
+- 水平速度指令被整个丢掉 → 前后左右指令完全无效
+- `Y_IGNORE` 没置位 → 飞控把 **Y = 0** 当控制目标 → 死命往 Y=0 飞
+- 加速度三轴没忽略 → 等于给了一个 0 加速度目标
+
+一旦打开 `enable_uplink` + `send_setpoint`，行为是「不理会左右前后、却横着甩」，
+起飞即偏航/翻转。**编译、运行、日志都不会报任何错**。当时 `enable_uplink` 默认 false，
+只因为还没开第二阶段才没炸。
+
+修法：按位定义重写为 12 个单轴常量 + 3 个打包常量 + 3 个语义化组合，其中
+`VELOCITY_YAW_RATE_MASK = 0x05C7`、`VELOCITY_XY_POSITION_Z_MASK = 0x05E3`
+（两个值均与 `pymavlink` 20.common 的常量按位或结果逐位一致）。
+`px4_node.py` 改为只用命名常量，**不再手写位或**。
+
+新增两条回归钉子：`test_position_target_typemask_values`（钉死 12 个单轴值与两个组合值，
+并断言「速度三轴必须生效、位置与加速度三轴必须忽略、FORCE_SET 不能置位」）、
+`test_velocity_mask_is_not_the_old_buggy_value`（点名挡住 29 这个历史错值）。
+测试数 18 → 20，全绿。
+
+### 🟠 `tools/px4_param_set.py` 写 INT32 参数会写错值
+
+两个错叠在一起：① 写 `ptype == 6` 时直接 `float(value)`，没做位模式换算
+（PX4 把整数参数的位模式当 float 传，写要 `unpack('<f', pack('<i', int(v)))`）；
+② `mavutil.mavlink_connection("COM9")` 在 Windows 上会把 COM9 当**日志文件**打开并抛
+`PermissionError`。现在按 `param_type` 自动换算 8 种整数类型，串口走 `mavserial()`。
+（日常改参仍推荐 `tools/px4_param.py`，它一直是正确的。）本次一并入库。
+
+### 🟡 `px4_node` 单实例锁的两个漏洞
+
+① 抢锁失败的分支里**仍然先构造了 `Px4Node()`**，而构造函数就会打开串口并起线程 ——
+双开只是被缩小、没有消除。现在改成「先拿锁 → 拿不到就直接退出」，根本不构造节点。
+② 锁文件的名字只从旧式 `--dev` 参数取，而真正决定打开哪个口的是 ROS 参数
+`serial_device`。两个人分别用 `-p serial_device:=X` 和 `--dev X` 时会算出**两个不同的
+锁名**，双开照旧。新增 `_peek_serial_device()`，按 rclpy 的优先级（ROS 参数 > `--dev`
+> 默认）统一，6 组 argv 用例已覆盖。
+
+### 🟡 垂直通道：先把架构选择摆出来，代码只加开关
+
+`/pid/cmd_vel` 只给 `vx/vy/yaw_rate`，`linear.z` 从不赋值（恒 0）⇒ 纯速度模式下
+垂直速度目标永远是 0，飞机没有有意升降的能力。G 题要起飞 18 dm、火源上降 10 dm、
+再爬回、最后降落，这件事必须先拍死。
+
+`px4_node` 新增 `altitude_mode`（默认 **`off`** = 行为完全不变）与
+`target_altitude_m`（默认 NaN），`position_z` 档把高度交给 PX4 自己的定高环
+（mask `0x05E3`：Z 用位置、XY 用速度）。依据是 PX4
+`mavlink_receiver.cpp::handle_message_set_position_target_local_ned` 逐轴把 ignore 位
+翻成 NaN，混合合法。默认关是刻意的：这是飞行行为的选择，不该混在一次改 bug 里生效。
+`target_altitude_m` 由参数回调搬运、串口线程只读，`ros2 param set` 立刻生效。
+
+### 🟡 飞行前检查加了 `COM_RC_OVERRIDE` bit1
+
+`tools/px4_preflight.py` 现在常读 `COM_RC_OVERRIDE`，缺 bit1（= 不是 3）时告警：
+出厂默认值 1 只开「自动模式打杆夺回」，**offboard 模式那一位是关的**，
+进了 offboard 推摇杆完全没反应，只有拨模式开关有用。
+
+### 文档
+
+`src/flight/px4_offboard/README.md` 新增两节：§5 掩码逐位表 + 这次事故的完整教训、
+§6 垂直通道三个方案的对照表与 `altitude_mode` 用法。
+
 ## v3.3.2 - 工具与文档收口
 
 本轮**没有改 `src/` 里任何一行代码**（`pos_link` 仍 v1.2.0、`px4_offboard` 仍 v3.1.0）。

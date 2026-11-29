@@ -87,12 +87,70 @@ DDS 路线上要另发 `OffboardControlMode` 当心跳。**MAVLink 路线上设�
 ⚠ 偏航是**反射**不是常量偏移（两边 z 轴正方向相反），所以不存在能对全部
 航向成立的常数 offset。全工程只允许 `frames.py` 这一处做换算。
 
+### 5. `POSITION_TARGET_TYPEMASK` 是「一个字段一位」，写错不会报错
+
+`SET_POSITION_TARGET_LOCAL_NED` 用 16 位掩码告诉我们**哪些字段不要**。它**不是**
+几组连续位，逐位含义（已用 `pymavlink` 20.common 对照钉死）：
+
+| 位 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 值 | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 |
+| 含义 | X | Y | Z | VX | VY | VZ | AX | AY | AZ | **FORCE_SET** | YAW | YAW_RATE |
+
+⚠ **bit9 是 `FORCE_SET`（把加速度当推力解释），不是「忽略推力」**。
+
+`mavlink_codec.py` 里现成的三个组合常量：
+
+| 常量 | 值 | 含义 | 用在 |
+|---|---|---|---|
+| `VELOCITY_YAW_RATE_MASK` | **0x05C7** | 位置/加速度/偏航角忽略，速度三轴 + 偏航角速度生效 | 纯速度 offboard（默认） |
+| `VELOCITY_XY_POSITION_Z_MASK` | **0x05E3** | X/Y 位置忽略、**Z 位置生效**；VX/VY 生效、VZ 忽略；加速度与偏航角忽略 | 高度交给飞控定高环 |
+| `VELOCITY_YAW_MASK` | 0x0DC7 | 用偏航角而不是偏航角速度时 | 一般不用 |
+
+🔴 **真实事故（v3.1.0 ~ v3.3.2）**：这六个常量曾被写成「名字 + 连续的 `1<<0..1<<5`」，
+于是「只控速度」算出来是 `1|4|8|16 = 29 = 0b11101`，真实含义是
+**`X_IGNORE | Z_IGNORE | VX_IGNORE | VY_IGNORE`**：
+
+- 水平速度指令被整个丢掉（VX/VY ignored）→ 前后左右指令完全无效
+- `Y_IGNORE` 没置位 → 飞控把 **Y = 0** 当成控制目标 → 拼命往 Y=0 飞
+- 加速度三轴没忽略 → 等于给了一个 0 加速度目标
+
+打开 `enable_uplink`+`send_setpoint` 之后，行为会是「不理会左右前后、却死命
+横着甩」——起飞即偏航/翻转，而**编译、运行、日志都不会报任何错**。
+现在 `test_mavlink_codec.py::test_position_target_typemask_values` 与
+`test_velocity_mask_is_not_the_old_buggy_value` 两条测试把数值钉死，
+并额外断言「速度三轴必须生效、位置与加速度三轴必须忽略」。
+
+### 6. 垂直通道归谁管：`altitude_mode`
+
+`/pid/cmd_vel` 目前**只给 vx / vy / yaw_rate，`linear.z` 从不赋值（恒 0）**，
+所以纯速度模式下等于「垂直速度目标永远 0」——飞机没有有意升降的能力。
+G 题需要起飞到 18 dm、火源上降到 10 dm、再爬回、最后降落，必须先把这件事拍死：
+
+| 方案 | 谁闭高度环 | mask | 优点 | 缺点 |
+|---|---|---|---|---|
+| **`off`**（默认，现状） | 树莓派（但 PID 没写 z） | 0x05C7 | 行为不变、最保守 | 无法升降 |
+| **`position_z`**（推荐） | **PX4 定高环** | 0x05E3 | 飞控有 100 Hz 测距融合，链路只要给「目标高度」；延迟不敏感 | Z 精度受 EKF2 高度基准影响 |
+| 树莓派自写高度 P 环 | 树莓派 | 0x05C7 | 全控制在一处 | 只有 25 Hz 位置 + 20 ms 延迟做外环，容易振荡 |
+
+选 `position_z` 的根据：PX4 的 `mavlink_receiver.cpp::handle_message_set_position_target_local_ned`
+是**逐轴**把 ignore 位翻成 NaN 的，所以「Z 用位置、XY 用速度」是合法混用。
+
+```bash
+ros2 param set /px4_node altitude_mode position_z
+ros2 param set /px4_node target_altitude_m 1.8      # 立刻生效，不用重启
+```
+
+⚠ 打开前确认 `LOCAL_POSITION_NED.z_valid == true`（测距/气压高度健康），
+否则 PX4 会拒绝这个 Z 目标。`altitude_mode` 默认 `off` 是刻意的：
+这是飞行行为的选择，不应该混在一次改 bug 里悄悄生效。
+
 ## 自检
 
 不需要 ROS、不需要 pytest：
 
 ```bash
-python3 test/test_mavlink_codec.py     # 18 项：含 3 个与 pymavlink 逐字节一致的参考帧
+python3 test/test_mavlink_codec.py     # 20 项：含 3 个与 pymavlink 逐字节一致的参考帧 + 掩码数值钉子
 python3 test/test_frames.py            # 16 项：含 2 万组随机位姿的不变式
 ```
 

@@ -84,6 +84,18 @@ class Px4Node(Node):
         self.declare_parameter("pose_timeout_ms", 300.0)
         self.declare_parameter("cmd_vel_timeout_ms", 300.0)
 
+        # ---------------- 垂直通道归谁管（G 题必须拍死的架构选择）----------------
+        # "off"        : 保持现状 —— 三个轴都用速度。`/pid/cmd_vel` 目前**只给
+        #                vx/vy/yaw_rate，linear.z 从不赋值（恒 0）**，所以等于
+        #                「垂直速度目标永远是 0」，飞机不会有意识地升降。
+        # "position_z" : **高度交给 PX4 自己的定高环**。我们只发一个目标高度：
+        #                Z 用位置设定点、XY 仍用速度，mask = 0x05E3。
+        # 为什么默认 off：这是飞行行为的选择，不该混在一次「修 bug」里悄悄改掉。
+        # 选 position_z 的理由见 README「垂直通道」一节：飞控有 100 Hz 的测距融合，
+        # 我们这条链路只有 25 Hz + 20 ms 延迟，闭环放在飞控上更稳。
+        self.declare_parameter("altitude_mode", "off")
+        self.declare_parameter("target_altitude_m", float("nan"))
+
         p = self.get_parameter
         self._dev = p("serial_device").value
         self._baud = int(p("baud").value)
@@ -110,6 +122,16 @@ class Px4Node(Node):
         self._pose_timeout_s = float(p("pose_timeout_ms").value) / 1000.0
         self._cmd_vel_timeout_s = float(p("cmd_vel_timeout_ms").value) / 1000.0
 
+        self._alt_mode = str(p("altitude_mode").value).strip().lower()
+        if self._alt_mode not in ("off", "position_z"):
+            self.get_logger().warning(
+                f"altitude_mode='{self._alt_mode}' 不认识，退回 'off'（只认 off / position_z）")
+            self._alt_mode = "off"
+        # 目标高度由「参数回调」写、串口线程读 —— 不跨线程调 get_parameter
+        self._target_alt = float(p("target_altitude_m").value)
+        self._warned_no_altitude = False
+        self.add_on_set_parameters_callback(self._on_param_update)
+
         # ---------------- 状态 ----------------
         self._lock = threading.Lock()
         self._hb = None
@@ -134,6 +156,7 @@ class Px4Node(Node):
         self._sp_t = 0.0
         self._vpe_sent = 0
         self._sp_sent = 0
+        self._sp_pos_z = 0
         self._next_vpe = 0.0
         self._next_sp = 0.0
 
@@ -325,14 +348,34 @@ class Px4Node(Node):
                 vx, vy, vz, yaw_rate = sp
                 vn, ve, vd = frames.map_velocity_to_px4((vx, vy, vz))
                 yr = frames.map_yaw_rate_to_px4(yaw_rate)
-                # 只控速度与偏航角速度：位置/加速度/推力/偏航角全部忽略
-                mask = (mc.POS_IGNORE | mc.ACC_IGNORE
-                        | mc.FORCE_IGNORE | mc.YAW_IGNORE)
                 t_ms = int(now * 1000.0) & 0xFFFFFFFF
-                self._write(ser, enc.set_position_target_local_ned(
-                    t_ms, vx=vn, vy=ve, vz=vd, yaw_rate=yr, type_mask=mask))
+
+                # 目标高度由参数回调写、这里只读（`ros2 param set` 立刻生效）
+                alt = self._target_alt
+                use_position_z = (self._alt_mode == "position_z") and not math.isnan(alt)
+
+                if use_position_z:
+                    # 高度位置交给飞控定高环；XY 仍是速度；偏航角速度由我们给。
+                    # NED 里 z 向下为正 ⇒ 目标高度 1.8 m 要发 -1.8。
+                    self._write(ser, enc.set_position_target_local_ned(
+                        t_ms, z=-alt, vx=vn, vy=ve, vz=0.0, yaw_rate=yr,
+                        type_mask=mc.VELOCITY_XY_POSITION_Z_MASK))
+                    self._sp_pos_z += 1
+                else:
+                    if self._alt_mode == "position_z" and not self._warned_no_altitude:
+                        self.get_logger().warning(
+                            "altitude_mode=position_z 但 target_altitude_m 还是 NaN，"
+                            "暂时按纯速度模式发（不会升降）")
+                        self._warned_no_altitude = True
+                    # 只控速度与偏航角速度：位置/加速度/偏航角全部忽略。
+                    # ★ 必须用命名好的组合常量，不要手写位或 —— 曾经手写成
+                    #   1<<0|1<<2|1<<3|1<<4 = 29，真实含义是 X/Z 位置 + VX/VY 速度被忽略，
+                    #   等于「不理会前后左右指令，却把 Y 位置拉到 0」。见 mavlink_codec 注释。
+                    self._write(ser, enc.set_position_target_local_ned(
+                        t_ms, vx=vn, vy=ve, vz=vd, yaw_rate=yr,
+                        type_mask=mc.VELOCITY_YAW_RATE_MASK))
+                    self._sp_sent += 1
                 self._next_sp = now + self._sp_interval
-                self._sp_sent += 1
 
     def _dispatch(self, msgid: int, payload: bytes):
         now = time.monotonic()
@@ -455,6 +498,28 @@ class Px4Node(Node):
 
     # ------------------------------------------------------------------
 
+    def _on_param_update(self, params):
+        """`ros2 param set ... target_altitude_m 1.8` 之后立刻生效。
+
+        串口线程按 10 Hz 读 `self._target_alt`，所以这里只做「搬运」，
+        不在这里做任何飞行逻辑判断。
+        """
+        from rcl_interfaces.msg import SetParametersResult
+
+        for prm in params:
+            if prm.name == "target_altitude_m":
+                self._target_alt = float(prm.value)
+                self.get_logger().info(f"目标高度改为 {self._target_alt:.2f} m")
+            elif prm.name == "altitude_mode":
+                mode = str(prm.value).strip().lower()
+                if mode not in ("off", "position_z"):
+                    return SetParametersResult(
+                        successful=False,
+                        reason="altitude_mode 只接受 'off' 或 'position_z'")
+                self._alt_mode = mode
+                self.get_logger().info(f"垂直通道模式改为 {mode}")
+        return SetParametersResult(successful=True)
+
     def snapshot(self) -> dict:
         """给调试/日志用的一份快照（不含锁外引用）。"""
         now = time.monotonic()
@@ -468,6 +533,9 @@ class Px4Node(Node):
                 "lpn_age_s": (now - self._lpn_t) if self._lpn_t else None,
                 "hb": dict(self._hb) if self._hb else None,
                 "lpn": dict(self._lpn) if self._lpn else None,
+                "altitude_mode": self._alt_mode,
+                "sp_sent": self._sp_sent,
+                "sp_pos_z": self._sp_pos_z,
             }
 
 
@@ -499,27 +567,54 @@ def _acquire_single_instance_lock(dev: str):
     return fd, path
 
 
+def _peek_serial_device(argv, default="/dev/flight_controller"):
+    """从命令行里猜出本进程将要打开哪个串口 —— 只为给单实例锁起个对的名字。
+
+    ★ 为什么不能只看 `--dev`：真正决定打开哪个口的是 ROS 参数 `serial_device`，
+    `--dev` 只是本节点早期留下的旧式写法。如果一个人用 `-p serial_device:=/dev/ttyUSB0`
+    启动、另一个人用 `--dev /dev/ttyUSB0`，旧实现会给它们算出**两个不同的锁名**，
+    于是双开照旧发生。这里按 rclpy 的优先级（ROS 参数 > `--dev` > 默认）统一。
+    """
+    dev = default
+    saw_ros_args = False
+    for i, a in enumerate(argv):
+        if a == "--ros-args":
+            saw_ros_args = True
+            continue
+        if a in ("-p", "--param") and i + 1 < len(argv):
+            name, sep, val = argv[i + 1].partition(":=")
+            if sep and name.strip() == "serial_device" and val.strip():
+                dev = val.strip()
+            continue
+        if a.startswith("--param="):
+            name, sep, val = a[len("--param="):].partition(":=")
+            if sep and name.strip() == "serial_device" and val.strip():
+                dev = val.strip()
+            continue
+        if not saw_ros_args and a in ("--dev", "-d") and i + 1 < len(argv):
+            dev = argv[i + 1]
+    return dev
+
+
 def main(args=None):
     rclpy.init(args=args)
 
-    # 先拿单实例锁，再建节点（建节点就会开串口）
-    dev = "/dev/flight_controller"
-    for i, a in enumerate(sys.argv):
-        if a.startswith("--ros-args"):
-            break
-        if a in ("--dev", "-d") and i + 1 < len(sys.argv):
-            dev = sys.argv[i + 1]
+    # ★ 顺序很关键：**先拿锁，再建节点**。建节点就会打开串口并起线程，
+    # 所以「拿不到锁」必须在构造之前返回 —— 曾经的写法是先 `Px4Node()` 再判锁，
+    # 抢锁失败的那个进程仍然会短暂占用串口，双开只被缩小而没有消除。
+    dev = _peek_serial_device(sys.argv)
     lock_fd, lock_path = _acquire_single_instance_lock(dev)
-
-    node = Px4Node()
-    if lock_fd is None and lock_path:
-        node.get_logger().fatal(
-            f"已有一个 px4_node 在占用 {dev}（锁文件 {lock_path}）。"
-            f" 两个进程同时读同一串口会让数据流劈半、现象极难排查 —— 本进程退出。"
-            f" 清理：pkill -f lib/px4_offboard/px4_node")
-        node.destroy_node()
+    if lock_path is not None and lock_fd is None:
+        print(f"[px4_node] 致命：已有一个 px4_node 在占用 {dev}（锁文件 {lock_path}）。",
+              file=sys.stderr)
+        print("[px4_node] 两个进程同时读同一串口会让字节流劈半、现象极难排查 —— 本进程退出。",
+              file=sys.stderr)
+        print("[px4_node] 清理：pkill -x px4_node（不要用 pkill -f，它会杀掉自己那条 shell）",
+              file=sys.stderr)
         rclpy.try_shutdown()
         return
+
+    node = Px4Node()
 
     try:
         rclpy.spin(node)

@@ -175,11 +175,54 @@ def test_vision_position_estimate_layout():
     assert usec == 123456789
 
 
+def test_position_target_typemask_values():
+    """把掩码的**数值**钉死 —— 这组常量曾整体写错，且编译期/运行期都看不出来。
+
+    权威值来自 MAVLink 公共定义（已用 pymavlink v20.common 对照）：
+      X=1 Y=2 Z=4 VX=8 VY=16 VZ=32 AX=64 AY=128 AZ=256
+      FORCE_SET=512 YAW=1024 YAW_RATE=2048
+    """
+    assert (mc.X_IGNORE, mc.Y_IGNORE, mc.Z_IGNORE) == (1, 2, 4)
+    assert (mc.VX_IGNORE, mc.VY_IGNORE, mc.VZ_IGNORE) == (8, 16, 32)
+    assert (mc.AX_IGNORE, mc.AY_IGNORE, mc.AZ_IGNORE) == (64, 128, 256)
+    assert (mc.FORCE_SET, mc.YAW_IGNORE, mc.YAW_RATE_IGNORE) == (512, 1024, 2048)
+
+    # 三轴打包
+    assert mc.POS_IGNORE == 0x007
+    assert mc.VEL_IGNORE == 0x038
+    assert mc.ACC_IGNORE == 0x1C0
+
+    # 「只控速度 + 偏航角速度」：位置忽略、加速度忽略、偏航角忽略，速度三轴都生效
+    assert mc.VELOCITY_YAW_RATE_MASK == 0x05C7
+    m = mc.VELOCITY_YAW_RATE_MASK
+    assert m & mc.VX_IGNORE == 0 and m & mc.VY_IGNORE == 0 and m & mc.VZ_IGNORE == 0, \
+        "速度三轴必须全部生效，否则发出去的 vx/vy/vz 会被飞控丢掉"
+    assert m & mc.YAW_RATE_IGNORE == 0, "这一路要控 yaw_rate，不能忽略它"
+    assert m & mc.X_IGNORE and m & mc.Y_IGNORE and m & mc.Z_IGNORE, "位置三轴必须忽略"
+    assert m & mc.AX_IGNORE and m & mc.AY_IGNORE and m & mc.AZ_IGNORE, "加速度三轴必须忽略"
+    assert m & mc.FORCE_SET == 0, "FORCE_SET 不能置位（那是把加速度当推力用）"
+
+    # 混合模式：XY 用速度、Z 用位置
+    assert mc.VELOCITY_XY_POSITION_Z_MASK == 0x05E3
+    h = mc.VELOCITY_XY_POSITION_Z_MASK
+    assert h & mc.X_IGNORE and h & mc.Y_IGNORE and not (h & mc.Z_IGNORE)
+    assert not (h & mc.VX_IGNORE) and not (h & mc.VY_IGNORE) and h & mc.VZ_IGNORE
+
+
+def test_velocity_mask_is_not_the_old_buggy_value():
+    """回归钉子：曾经算出来的 29 (0b11101) 是错的，任何再手写位或的写法都要被这条挡住。"""
+    old_buggy = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4)     # 29
+    assert old_buggy == 29
+    assert mc.VELOCITY_YAW_RATE_MASK != old_buggy
+    # 用正确常量反推：位或的结果必须等于 0x05C7
+    assert (mc.POS_IGNORE | mc.ACC_IGNORE | mc.YAW_IGNORE) == 0x05C7
+
+
 def test_set_position_target_layout():
     enc = mc.MavlinkEncoder()
     frame = enc.set_position_target_local_ned(
         1000, vx=0.1, vy=-0.2, vz=-0.5, yaw_rate=0.3,
-        type_mask=mc.POS_IGNORE | mc.ACC_IGNORE | mc.FORCE_IGNORE)
+        type_mask=mc.VELOCITY_YAW_RATE_MASK)
     p = mc.MavlinkParser()
     mid, payload, ok = p.feed(frame)[0]
     assert mid == mc.MSG_SET_POSITION_TARGET_LOCAL_NED and ok is True
@@ -187,7 +230,7 @@ def test_set_position_target_layout():
     d = struct.unpack("<I11fHBBB", payload)
     assert d[0] == 1000
     assert abs(d[4] - 0.1) < 1e-6 and abs(d[5] + 0.2) < 1e-6 and abs(d[6] + 0.5) < 1e-6
-    assert d[12] == (mc.POS_IGNORE | mc.ACC_IGNORE | mc.FORCE_IGNORE)
+    assert d[12] == 0x05C7
     assert d[15] == mc.MAV_FRAME_LOCAL_NED
 
 
