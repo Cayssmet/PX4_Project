@@ -1,6 +1,6 @@
 # 无人机导航工作区版本清单
 
-当前工作区发布版本：**v3.3.1**（2023 电赛 G 题《空地协同智能消防》：`pos_link` 已迁入 `~/ros2_ws`，环路实测通过）
+当前工作区发布版本：**v3.3.2**（2023 电赛 G 题《空地协同智能消防》：MAVLink 链路已实测达标，工具与文档收口）
 
 > 想回到"还没碰 PX4"的状态：`git checkout v1.2.0`。想回到"还没有 v2 迁移代码"的状态：`git checkout v1.1`。
 > 想回到"还没按 G 题重构"的状态：`git checkout v2.0.0`。
@@ -47,6 +47,8 @@
 - `v3.2.1`：**pos_link 方向反转**。v3.2.0 归档时把链路写反了（ESP32 → 树莓派），按项目实际需求改为**树莓派 → ESP32-S3**：树莓派算坐标、按 1 Hz 下发，ESP32 接收后执行。协议字节不变（12 字节定长帧 + CRC-16/CCITT-FALSE + 两条参考帧照旧）；改的是传输角色与代码：`bridge_node.py` 由「监听解析」改为「订阅 `input_topic` → 定时推送」（坐标源做成接口），`frame.py` 增 `FrameReader`，固件 `esp32_pos_tx` 改为 `esp32_pos_rx`（收帧 + `on_position()` 钩子），`tools/pos_link_sim.py` 改为假 ESP32 收包，文档与时序全面更正。
 - `v3.3.0`：**小车通信统一到 `pos_link`**。删除骨架包 `src/comm/car_link` 与 `tools/car_link_sim.py`（那套 9000 端口、`AA 55 + VER + TYPE + LEN` 变长帧从未实现，留着只会让队友照错文档写）；`docs/通信协议设计_v1.md` §3 按实际实现重写（12 字节定长帧、`:5000`、单向下发），原多字段想法压缩为「候选扩展字段」并在文中写明扩展规则；`uav_bringup` 的 `car_link` 依赖改 `pos_link`、launch 里的占位节点删除；同步 `src/README.md`、赛题解读、`competition_g` README。另并入 v3.2.1 之后的三个上板修复：`pos_link/package.xml` 非法 XML、`rclpy` 命名冲突、ESP32 目标固定与 ESP-IDF 产物忽略规则。
 - `v3.3.1`：**`pos_link` 迁入 `~/ros2_ws` + 校验接口预留**。核对 `/home/ljz/px4_ws` 里的旧副本，除 `bridge_node.py` 少两行注释外与仓库逐字节一致；已复制到 `~/ros2_ws/src/comm/pos_link` 并 `colcon build` 通过，环路实测（新构建、5100 端口）收到 5 个好帧、0 坏帧、0 次序号跳变。代码上 `pos_link` 升 **v1.2.0**：`bridge_node.py` 新增 `_validate_target(msg, x, y)` 预留校验接口（当前一律放行），`frame_id`/场地范围/跳变检测以后只改这一个函数；**场地范围校验按决定暂不启用**。
+- `v3.3.2`：**工具与文档收口（无 `src/` 改动）**。把 2026-11-29 调参期间散落在本机的 12 个脚本入库（飞控标定实测 6 个、`.ulg` 离线分析 5 个、`px4_link_quality.py` 链路体检），新增 `tools/README.md` 工具索引（分「日常必用 / 标定实测 / 日志分析 / 已退役留证」四组，含依赖装法与三个必踩坑）；`deploy/scripts/` 三个树莓派运维脚本入库（编译 / 只读验证 / 清理残留）+ 目录 README；
+`docs/M1_操作手册_派能读飞控.md` 顶部加**退役横幅**（uXRCE-DDS 路线已废弃，改 MAVLink），`ulog_scan.py` 去掉硬编码 Windows 绝对路径与 `chr(92)` 路径切分（Linux 下会错）。
 - 后续功能修改先更新对应包版本，再同步本文件和根目录 `VERSION`。
 
 ## 版本线划分（2026-10 起）
@@ -70,6 +72,7 @@
 | `v3.1.0` | **飞控链路改 MAVLink**：`px4_offboard` 改 ament_python，新增 `mavlink_codec.py` / `frames.py` / `px4_node.py`（只读）；C++ 骨架移入 `archive/legacy_v2_cpp_frame_transforms/`；板级测试 18+16 项全绿 | `v3.1.0` |
 | `v3.2.0` | **ESP32-S3 坐标链路跑通**：新增 `src/comm/pos_link` + `firmware/esp32_pos_tx`；树莓派开热点当 AP、ESP32 作 STA，12 字节定长帧 1 Hz → `/esp32/position`；真机 1.000 Hz 无丢帧 | `v3.2.0` |
 | `v3.2.1` | **pos_link 方向反转**：改为树莓派 → ESP32-S3 下发坐标（`pos_link` v1.1.0，固件 `esp32_pos_rx`）；坐标源做成 `input_topic` 接口；协议字节不变 | `v3.2.1` |
+| `v3.3.2` | **工具与文档收口**：12 个调参/分析脚本入库 + `tools/README.md` 索引 + `deploy/scripts/` 运维三件套 + M1 手册退役横幅 + `ulog_scan.py` 去掉硬编码路径 | `v3.3.2` |
 | `v3.3.0` | **小车通信统一到 `pos_link`**：删除 `car_link` 包与 `car_link_sim.py`；协议文档 §3 按实际实现重写；并入三个上板修复 | `v3.3.0` |
 
 > 历史条目里出现的 `car_link`（v3.0.0 / v3.0.1 行）只作记录 —— 该包已在 v3.3.0 删除。

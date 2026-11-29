@@ -1,5 +1,90 @@
 # 版本变更记录
 
+## v3.3.2 - 工具与文档收口
+
+本轮**没有改 `src/` 里任何一行代码**（`pos_link` 仍 v1.2.0、`px4_offboard` 仍 v3.1.0）。
+做的是把 11 月 29 日调参期间散落在本机、一直没入库的脚本收进来，
+补上树莓派侧一直只在 `/tmp` 里滚的运维脚本，并修掉两处会误导人的地方。
+
+### 新增入库的 12 个脚本
+
+飞控标定与实测（解决「起飞单向漂移 / 罗盘被拒收」那次用到的）：
+
+- `tools/px4_accel_cal.py` / `tools/px4_accel_cal_nsh.py` —— 触发加速度计六面标定。
+  后者走 nsh 控制台回显进度，**因为这台飞控的 USB MAVLink 口是 Onboard 模式，
+  `STATUSTEXT` 根本发不到地面站**（实测 169 秒 6 万条报文里 0 条 STATUSTEXT）。
+- `tools/px4_gyrocal_test.py` —— 陀螺仪标定「到底跑没跑」的**数值判据**：标定前后读
+  `CAL_GYRO*_XOFF/YOFF/ZOFF` 比数值，不依赖任何日志。
+- `tools/px4_motor_mag_test.py` —— 拆桨电机磁干扰量化（`ACTUATOR_TEST` 驱动四电机，
+  同时看 `SCALED_IMU` 的 \|B\| 与 EKF `mag_ratio`）。这版固件不认
+  `MAV_CMD_DO_MOTOR_TEST(209)`，必须走 commander 的 `ACTUATOR_TEST`。
+- `tools/px4_status_text_watch.py` / `tools/px4_ftp_pull.py`
+
+`.ulg` 离线分析（全部基于 `pyulog`，不占串口）：
+
+- `tools/ulog_dig.py`（盘点 topic 与字段范围）、`tools/ulog_window.py`（统一时间轴时序表）、
+  `tools/ulog_zoom.py`（高密度缩放找突变时刻）、`tools/ulog_innov.py`（EKF 创新比与融合状态）、
+  `tools/ulog_scan.py`（批量找 Position 起飞/炸机特征）
+
+链路体检：
+
+- `tools/px4_link_quality.py` —— 量频率、帧间隔 p50/p95/max、往返延迟、上下行字节率、坏 CRC。
+  **开跑前强制检查串口有没有被别的进程抢占**（`MicroXRCEAgent` 是历史惯犯），
+  并提供 `--rtt-only` 干净 RTT 模式。
+- `tools/px4_preflight.py` —— 飞行前检查九项（链路 / 解锁 / 姿态水平 / EKF 创新比 / 磁强 /
+  传感器发布 / RC 与模式槽位 / **电机输出为零** / 关键参数对照），退出码分级 0/1/2/3。
+
+### 新增 `deploy/scripts/`（树莓派运维三件套）
+
+| 脚本 | 干什么 |
+| --- | --- |
+| `build_px4_offboard.sh` | 在派上编译 `px4_offboard`，并把 `PYTHONPATH` 那个坑写死在里面 |
+| `run_px4_node_readonly.sh` | 只读验证：**先查串口有没有被别人占** → 起节点 → 抓一条 `/flight/status` → 量 10 Hz → 数「串口异常」 |
+| `kill_ros_nodes.sh` | 杀残留 `px4_node` 并复查串口释放（模式串写在脚本里，避开 `pkill -f` 自杀） |
+
+配 `deploy/scripts/README.md`：三个脚本的用途、`WS`/`DEV` 环境变量、拷贝命令，
+以及两个必踩坑（`colcon` 报 `No module named 'ament_package'` 的真实原因、
+`pkill -f` 会杀掉自己所在 ssh 会话）。
+
+### 新增 `tools/README.md`
+
+按「日常必用 / 飞控标定实测 / 日志离线分析 / 已退役留证」四组索引全部 30+ 个脚本，
+每个都写「一句话 + 典型用法」；另含依赖装法（`tools/.pylibs`）与三个必踩坑：
+
+1. **串口只能有一个读者** —— 两个进程同时开同一个 tty 时内核把字节分给其中之一，
+   症状是「频率 0.1 Hz + 坏 CRC 359 个 + 解析出根本不存在的消息 ID」，
+   **看起来完全不像抢串口**，第一嫌疑永远是「还有没有别人在开这个口」。
+2. **`pkill -f` 会杀掉你自己**（匹配到正在跑这条命令的 ssh/bash），用 `pkill -x`；
+   另 `bash x.sh | head` 会 SIGPIPE 掉脚本，末尾清理不执行、留下僵尸进程占串口。
+3. **PX4 两个协议坑**：`INT32` 参数按 float 位模式发（denormal）；`PARAM_SET` 只改 RAM
+   不写 flash，必须补 `MAV_CMD_PREFLIGHT_STORAGE(245) param1=1`。
+
+### 修掉两处会误导人的地方
+
+- **`docs/M1_操作手册_派能读飞控.md` 顶部加退役横幅**。那份手册写的是 uXRCE-DDS 路线
+  （`SER_TEL3_BAUD=921600`，实测根本不通），而项目从 v3.1.0 起已全面改走 MAVLink。
+  照旧文档做会浪费一整晚，且「921600 收不到数据」会被误判成硬件坏了。横幅里给了新旧对照表、
+  放弃 DDS 的实测理由（DDS 固定灌 27 条话题 35 KB/s vs 线只有 11.5 KB/s），并指向
+  现在该看的 `src/flight/px4_offboard/README.md` 与 `docs/通信协议设计_v1.md` §4。
+- **`tools/ulog_scan.py` 去掉硬编码路径**。原来默认 `D:\09_PX4\_logs\*.ulg`，
+  且用 `f.split(chr(92))[-1]` 切文件名（Linux 路径下会把整条路径当文件名）。
+  改为不给参数时扫 `logs/`、`_logs/`、当前目录，文件名用 `os.path.basename`。
+
+### 本轮实测数字（记在这里，以后对照）
+
+链路体检（单 Agent、`MicroXRCEAgent` 已 `disable --now`）：
+
+| 配置 | 结果 |
+| --- | --- |
+| 25 Hz 位置 + 10 Hz 姿态 + 2 Hz 状态（60 s） | 位置 **25.00 Hz**、姿态 19.78 Hz（含 Minimal 自带 10 Hz）、**坏 CRC 0**、下行 3055 B/s（26.5%） |
+| 50 Hz 位置 + 30 Hz 姿态（30 s，余量测试） | 位置 **49.40 Hz**、姿态 38.68 Hz、**坏 CRC 0**、下行 5744 B/s（49.9%） |
+| 干净往返延迟（`--rtt-only`，15 样本） | **p50 20.2 ms、p95 20.4 ms、max 20.4 ms**（抖动仅 0.2 ms） |
+
+结论：115200 足够，生产配置（25 Hz 位置 + 10 Hz 姿态 + 30 Hz 视觉位姿 + 10 Hz 设定点）约用 56%；
+不要为了「更快」把线压过 80%，否则又开始掉帧。另：飞控对每次点名都回一个 `COMMAND_ACK`
+（50 Hz 测试里占 2503 条 / 约 830 B/s），而 `ATTITUDE` 在 Minimal 模式下本来就自带 10 Hz，
+**不必点名**，去掉可白省 10 次/秒。
+
 ## v3.3.1 - `pos_link` 迁移进 `~/ros2_ws` + 校验接口预留
 
 在树莓派上实地核对后完成的收口。

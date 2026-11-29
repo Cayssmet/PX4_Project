@@ -4,3 +4,7 @@
 # 拷到树莓派（Linux）执行时会报 "bad interpreter" 而跑不起来。
 * text=auto
 *.sh text eol=lf
+# .py 同样锁定 LF：这些脚本大量是「在 Windows 上写、scp 到树莓派执行」，
+# 若工作区是 CRLF，拷过去 shebang 会变成 "#!/usr/bin/env python3\r"，
+# 执行时报 bad interpreter（和 .sh 同一个病）。
+*.py text eol=lf
