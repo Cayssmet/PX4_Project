@@ -791,21 +791,22 @@ namespace lslidar_driver
 				}
 				const rclcpp::Time sweep_end_time = get_clock()->now();
 				boost::unique_lock<boost::mutex> lock(mutex_);
+				bool publish_completed_scan = true;
 				if (time_.nanoseconds() != 0)
 				{
 					const double sweep_interval_seconds = (sweep_end_time - time_).seconds();
 					if (!std::isfinite(sweep_interval_seconds) ||
 						sweep_interval_seconds <= 0.0 || sweep_interval_seconds > 0.5)
 					{
-						if (!scan_clock_jump_latched_)
-						{
-							RCLCPP_ERROR(
-								get_logger(),
-								"LaserScan clock discontinuity detected (%.3f s); "
-								"scan output is stopped until the driver restarts.",
-								sweep_interval_seconds);
-						}
-						scan_clock_jump_latched_ = true;
+						// 时钟跳变/单次倾斜只丢这一帧，绝不永久停止发布。
+						// 把两个时间边界都对齐到当前扫描结束时刻，下一帧
+						// （正常间隔）会自动恢复发布，无需重启驱动。
+						RCLCPP_WARN_THROTTLE(
+							get_logger(), *get_clock(), 2000,
+							"LaserScan clock discontinuity detected (%.3f s); "
+							"dropping this sweep and re-syncing the clock.",
+							sweep_interval_seconds);
+						publish_completed_scan = false;
 					}
 				}
 				scan_points_bak_.resize(scan_points_.size());
@@ -816,13 +817,22 @@ namespace lslidar_driver
 					scan_points_[k].degree = 0;
 					scan_points_[k].intensity = 0;
 				}
-				// LaserScan timestamps describe the first point in the sweep. Keep
-				// both sweep boundaries consistent before waking the publisher.
-				// On the first sweep there is no previous boundary, so publish a
-				// zero-duration scan instead of an epoch-based duration.
-				pre_time_ = (time_.nanoseconds() == 0) ? sweep_end_time : time_;
-				time_ = sweep_end_time;
-				const bool publish_completed_scan = !scan_clock_jump_latched_;
+				if (publish_completed_scan)
+				{
+					// LaserScan timestamps describe the first point in the sweep. Keep
+					// both sweep boundaries consistent before waking the publisher.
+					// On the first sweep there is no previous boundary, so publish a
+					// zero-duration scan instead of an epoch-based duration.
+					pre_time_ = (time_.nanoseconds() == 0) ? sweep_end_time : time_;
+					time_ = sweep_end_time;
+				}
+				else
+				{
+					// 丢弃的这一帧占用了 [time_, sweep_end_time]；下一帧的
+					// 起点就是 sweep_end_time。
+					pre_time_ = sweep_end_time;
+					time_ = sweep_end_time;
+				}
 				lock.unlock();
 				if (publish_completed_scan)
 					pubscan_cond_.notify_one();

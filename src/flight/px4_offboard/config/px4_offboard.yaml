@@ -25,3 +25,18 @@ px4_node:
     reconnect_interval_ms: 2000  # 串口打不开时的重试间隔
 
     print_status: true           # 打印 ACK 与飞控 STATUSTEXT
+
+    # ---- EV 上行（安全底线：默认关闭，必须显式改 true 才发控制量）----
+    enable_uplink: false
+    # EV 位姿消息类型：
+    #   odometry = ODOMETRY(331)，带 frame_id/协方差/reset_counter/quality（推荐）
+    #   vpe      = VISION_POSITION_ESTIMATE(102)，旧链路向下兼容
+    ev_msg_type: "odometry"
+    # true：串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控按固定频率发
+    # LOCAL_POSITION_NED/ATTITUDE/EXTENDED_SYS_STATE/ESTIMATOR_STATUS/TIMESYNC，
+    # 并关闭 HIGHRES_IMU、停止高频 REQUEST_MESSAGE(512) 轮询。
+    # 需要飞控 MAV_2_MODE=8(EXTVISION)；运行中改此项无效，必须重启节点。
+    use_message_interval: false
+    # 固定航向锁死（ENU 弧度）：有限值 = 忽略 yaw_rate 并锁死该航向；
+    # .nan = 保持原有 yaw_rate 行为不变（默认）。
+    hold_yaw_rad: .nan

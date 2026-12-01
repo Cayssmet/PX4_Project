@@ -8,6 +8,7 @@
     python3 test/test_mavlink_codec.py
 """
 
+import math
 import os
 import struct
 import sys
@@ -16,14 +17,30 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from px4_offboard import mavlink_codec as mc  # noqa: E402
 
-# pymavlink 生成的参考帧（sysid=255 compid=190）
+# pymavlink 2.4.50 生成的参考帧（sysid=255 compid=190）
 GOLDEN_HEARTBEAT = bytes.fromhex("fe0900ffbe000000000006080004034921")
+# COMMAND_LONG(76) v1，seq=1，command=511，p1=32，p2=50000
 GOLDEN_CMD_SET_INTERVAL = bytes.fromhex(
-    "fe2101ffbe4c00000042005043470000000000000000000000000000000000000000"
-    "f400010100fb82")
+    "fe2101ffbe4c"                 # v1 头：len=33, seq=1, sys=255, comp=190, msg=76
+    "0000004200504347"             # p1=32.0, p2=50000.0
+    + "00000000" * 5               # p3..p7
+    + "ff01010100"                 # command=511, target 1/1, confirmation=0
+    + "9aa4")                      # CRC
 GOLDEN_PARAM_READ = bytes.fromhex(
     "fe1402ffbe14ffff010155585243455f4444535f434647000000"
     "f318")
+# ODOMETRY(331) v2，seq=0：
+#   time_usec=1700000000123456, x/y/z=1.25/-2.5/0.75,
+#   q=(0.5,-0.25,0.125,0)，速度/角速度/协方差全 NaN，
+#   frame_id=child_frame_id=20(LOCAL_FRD), reset=0, estimator=2(VISION), quality=100
+# 末尾 48 个 0000c07f = 6 个速度/角速度 + 42 个协方差 NaN。
+GOLDEN_ODOMETRY = bytes.fromhex(
+    "fde9000000ffbe4b0100"
+    "40222018240a0600"
+    "0000a03f000020c00000403f"
+    "0000003f000080be0000003e00000000"
+    + "0000c07f" * 48
+    + "1414000264d309")
 
 
 def test_golden_heartbeat():
@@ -36,6 +53,74 @@ def test_golden_command_long():
     enc.heartbeat()  # 消耗 seq=0，让下一条的 seq=1
     frame = enc.command_long(mc.MAV_CMD_SET_MESSAGE_INTERVAL, 32.0, 50000.0)
     assert frame == GOLDEN_CMD_SET_INTERVAL
+
+
+def test_set_message_interval_command_number():
+    """244 是消息 ID，不是命令号；命令号必须是 511。"""
+    assert mc.MAV_CMD_SET_MESSAGE_INTERVAL == 511
+    enc = mc.MavlinkEncoder(sysid=255, compid=190)
+    enc.heartbeat()
+    assert enc.set_message_interval(32, 50000) == GOLDEN_CMD_SET_INTERVAL
+
+
+def test_set_message_interval_fields():
+    enc = mc.MavlinkEncoder()
+    mid, payload, ok = mc.MavlinkParser().feed(
+        enc.set_message_interval(105, -1))[0]
+    assert mid == mc.MSG_COMMAND_LONG and ok is True
+    assert len(payload) == 33
+    p1, p2 = struct.unpack("<2f", payload[:8])
+    command = struct.unpack("<H", payload[28:30])[0]
+    assert command == 511
+    assert p1 == 105.0 and p2 == -1.0
+
+
+def test_golden_odometry_v2():
+    enc = mc.MavlinkEncoder(sysid=255, compid=190)
+    frame = enc.odometry(
+        1700000000123456, 1.25, -2.5, 0.75,
+        q=(0.5, -0.25, 0.125, 0.0))
+    assert frame == GOLDEN_ODOMETRY
+    assert frame[0] == mc.MAVLINK_STX_V2
+    assert frame[1] == 233          # 载荷 233 字节，末字节 100 无需裁剪
+    assert frame[7:10] == struct.pack("<I", mc.MSG_ODOMETRY)[:3]
+    assert mc.CRC_EXTRA[mc.MSG_ODOMETRY] == 91
+
+
+def test_odometry_parser_roundtrip():
+    enc = mc.MavlinkEncoder()
+    frame = enc.odometry(
+        1700000000123456, 1.25, -2.5, 0.75,
+        q=(0.5, -0.25, 0.125, 0.0))
+    out = mc.MavlinkParser().feed(frame)
+    assert len(out) == 1
+    mid, payload, ok = out[0]
+    assert mid == mc.MSG_ODOMETRY and ok is True
+    assert len(payload) == 233
+    vals = struct.unpack("<Q55fBBBBb", payload)
+    assert vals[0] == 1700000000123456
+    assert (vals[1], vals[2], vals[3]) == (1.25, -2.5, 0.75)
+    assert vals[4:8] == (0.5, -0.25, 0.125, 0.0)
+    # 6 个速度/角速度 + 42 个协方差都是 NaN
+    assert all(math.isnan(v) for v in vals[8:56])
+    assert vals[56] == mc.MAV_FRAME_LOCAL_FRD
+    assert vals[57] == mc.MAV_FRAME_LOCAL_FRD
+    assert vals[58] == 0
+    assert vals[59] == mc.MAV_ESTIMATOR_TYPE_VISION == 2
+    assert vals[60] == 100
+
+
+def test_pack_v2_trims_trailing_zeros_but_keeps_one_byte():
+    enc = mc.MavlinkEncoder()
+    frame = enc.pack_v2(mc.MSG_HEARTBEAT, b"\x01\x00\x00")
+    assert frame[0] == mc.MAVLINK_STX_V2
+    assert frame[1] == 1
+    assert frame[10:11] == b"\x01"
+    mid, payload, ok = mc.MavlinkParser().feed(frame)[0]
+    assert mid == mc.MSG_HEARTBEAT and payload == b"\x01" and ok is True
+
+    all_zero = enc.pack_v2(mc.MSG_HEARTBEAT, b"\x00\x00\x00")
+    assert all_zero[1] == 1, "v2 至少要保留 1 字节，不能裁成 0"
 
 
 def test_golden_param_request_read():
@@ -53,7 +138,7 @@ def test_crc_extra_complete():
             mc.MSG_COMMAND_LONG, mc.MSG_COMMAND_ACK,
             mc.MSG_SET_POSITION_TARGET_LOCAL_NED,
             mc.MSG_VISION_POSITION_ESTIMATE, mc.MSG_ESTIMATOR_STATUS,
-            mc.MSG_EXTENDED_SYS_STATE, mc.MSG_STATUSTEXT]
+            mc.MSG_EXTENDED_SYS_STATE, mc.MSG_STATUSTEXT, mc.MSG_ODOMETRY]
     missing = [m for m in need if m not in mc.CRC_EXTRA]
     assert not missing, f"缺 CRC_EXTRA: {missing}"
 
@@ -207,6 +292,28 @@ def test_position_target_typemask_values():
     h = mc.VELOCITY_XY_POSITION_Z_MASK
     assert h & mc.X_IGNORE and h & mc.Y_IGNORE and not (h & mc.Z_IGNORE)
     assert not (h & mc.VX_IGNORE) and not (h & mc.VY_IGNORE) and h & mc.VZ_IGNORE
+
+    # 只控速度 + 固定 yaw 角：yaw 生效、yaw_rate 忽略
+    assert mc.VELOCITY_YAW_MASK == 0x09C7
+    assert not (mc.VELOCITY_YAW_MASK & mc.YAW_IGNORE)
+    assert mc.VELOCITY_YAW_MASK & mc.YAW_RATE_IGNORE
+
+
+def test_velocity_xy_position_z_yaw_mask():
+    """「XY 速度 + Z 位置 + 固定 yaw 角」掩码必须让 YAW 生效。
+
+    ★ T-002 任务单写的 0x0DE3 = 0x09E3 | YAW_IGNORE，会把固定 yaw 丢掉；
+      这里按 MAVLink 位定义钉死正确值，并显式禁止 YAW_IGNORE。
+    """
+    m = mc.VELOCITY_XY_POSITION_Z_YAW_MASK
+    assert m == 0x09E3
+    assert m != 0x0DE3, "0x0DE3 多了 YAW_IGNORE，固定航向会被飞控忽略"
+    assert m & mc.X_IGNORE and m & mc.Y_IGNORE and not (m & mc.Z_IGNORE)
+    assert not (m & mc.VX_IGNORE) and not (m & mc.VY_IGNORE) and m & mc.VZ_IGNORE
+    assert m & mc.ACC_IGNORE == mc.ACC_IGNORE
+    assert not (m & mc.YAW_IGNORE), "固定 yaw 角必须生效"
+    assert m & mc.YAW_RATE_IGNORE
+    assert m & mc.FORCE_SET == 0
 
 
 def test_velocity_mask_is_not_the_old_buggy_value():

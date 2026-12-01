@@ -83,6 +83,13 @@ class Px4Node(Node):
         self.declare_parameter("cmd_vel_topic", "/pid/cmd_vel")
         self.declare_parameter("pose_timeout_ms", 300.0)
         self.declare_parameter("cmd_vel_timeout_ms", 300.0)
+        # "odometry" = ODOMETRY(331)（推荐）；"vpe" = VISION_POSITION_ESTIMATE(102)
+        self.declare_parameter("ev_msg_type", "odometry")
+        # True 时串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控按频率发流，
+        # 并停止高频 REQUEST_MESSAGE(512) 轮询（详见 _configure_message_intervals）。
+        self.declare_parameter("use_message_interval", False)
+        # 有限值 = ENU 弧度，锁死该航向（同时忽略 yaw_rate）；NaN = 保持原 yaw_rate 行为。
+        self.declare_parameter("hold_yaw_rad", float("nan"))
 
         # ---------------- 垂直通道归谁管（G 题必须拍死的架构选择）----------------
         # "off"        : 保持现状 —— 三个轴都用速度。`/pid/cmd_vel` 目前**只给
@@ -122,6 +129,17 @@ class Px4Node(Node):
         self._pose_timeout_s = float(p("pose_timeout_ms").value) / 1000.0
         self._cmd_vel_timeout_s = float(p("cmd_vel_timeout_ms").value) / 1000.0
 
+        self._ev_msg_type = str(p("ev_msg_type").value).strip().lower()
+        if self._ev_msg_type not in ("odometry", "vpe"):
+            self.get_logger().warning(
+                f"ev_msg_type='{self._ev_msg_type}' 不认识，退回 'odometry'（只认 odometry / vpe）")
+            self._ev_msg_type = "odometry"
+        self._use_message_interval = bool(p("use_message_interval").value)
+        self._hold_yaw_rad = float(p("hold_yaw_rad").value)
+        if math.isinf(self._hold_yaw_rad):
+            self.get_logger().warning("hold_yaw_rad 不能是 Inf，按 NaN（不锁航向）处理")
+            self._hold_yaw_rad = float("nan")
+
         self._alt_mode = str(p("altitude_mode").value).strip().lower()
         if self._alt_mode not in ("off", "position_z"):
             self.get_logger().warning(
@@ -150,13 +168,17 @@ class Px4Node(Node):
         self._acks = 0
         self._texts = []
         # 上行缓存（由 ROS 回调写入，串口线程读走）
-        self._pose = None            # (px, py, pz, qw, qx, qy, qz)  —— map(ENU/FLU) 原始值
+        # (px, py, pz, qw, qx, qy, qz, usec) —— map(ENU/FLU) 原始值 + 扫描时间戳
+        self._pose = None
         self._pose_t = 0.0
         self._sp = None              # (vx, vy, vz, yaw_rate)        —— map(ENU) 世界系速度
         self._sp_t = 0.0
         self._vpe_sent = 0
+        self._odom_sent = 0
+        self._ev_reset_counter = 0
         self._sp_sent = 0
         self._sp_pos_z = 0
+        self._yaw_hold_sent = 0
         self._next_vpe = 0.0
         self._next_sp = 0.0
 
@@ -175,9 +197,11 @@ class Px4Node(Node):
                 PoseStamped, str(p("pose_topic").value), self._on_pose, 10)
             self.create_subscription(
                 TwistStamped, str(p("cmd_vel_topic").value), self._on_cmd_vel, 10)
+            ev_name = "ODOMETRY(331)" if self._ev_msg_type == "odometry" \
+                else "VISION_POSITION_ESTIMATE(102)"
             self.get_logger().warn(
                 "★ 上行已启用（enable_uplink=true）：本节点会向飞控发送"
-                f"{' VISION_POSITION_ESTIMATE' if self._want_pose else ''}"
+                f"{' ' + ev_name if self._want_pose else ''}"
                 f"{' SET_POSITION_TARGET_LOCAL_NED' if self._want_sp else ''}"
                 "。地面验证请拆桨；视觉位姿会把 EKF2 位置原点重锚到它上面。")
         else:
@@ -188,9 +212,11 @@ class Px4Node(Node):
         self._thread.start()
 
         self.create_timer(1.0 / max(self._status_hz, 1.0), self._publish_status)
+        downlink_desc = ("SET_MESSAGE_INTERVAL(511)" if self._use_message_interval
+                         else f"点名 {sorted(self._poll_interval)}")
         self.get_logger().info(
-            f"px4_node 启动（只读模式）：{self._dev} @ {self._baud}，"
-            f"点名 {sorted(self._poll_interval)}，状态 {self._status_hz:.0f} Hz")
+            f"px4_node 启动（{'上行已启用' if self._enable_uplink else '只读模式'}）："
+            f"{self._dev} @ {self._baud}，{downlink_desc}，状态 {self._status_hz:.0f} Hz")
 
     # ------------------------------------------------------------------
     # 串口线程
@@ -205,9 +231,12 @@ class Px4Node(Node):
 
         enc = mc.MavlinkEncoder()
         parser = mc.MavlinkParser()
-        next_due = {mid: 0.0 for mid in self._poll_interval}
+        # use_message_interval=True 时飞控自己按频率发流，512 点名全部停掉。
+        poll_interval = {} if self._use_message_interval else self._poll_interval
+        next_due = {mid: 0.0 for mid in poll_interval}
         next_hb = 0.0
         ser = None
+        just_opened = False
         warned = False
         read_errors = 0
 
@@ -222,6 +251,7 @@ class Px4Node(Node):
                         self._serial_ok = True
                     self.get_logger().info(f"串口已打开：{self._dev} @ {self._baud}")
                     warned = False
+                    just_opened = True
                 except Exception as exc:  # noqa: BLE001
                     if not warned:
                         self.get_logger().warn(
@@ -233,12 +263,16 @@ class Px4Node(Node):
 
             now = time.monotonic()
 
-            # ---- 发送：心跳 + 定时点名 ----
+            # ---- 发送：心跳 + 定时点名（或打开串口后一次性配置流频率）----
             try:
                 if self._heartbeat_interval > 0.0 and now >= next_hb:
                     self._write(ser, enc.heartbeat())
                     next_hb = now + self._heartbeat_interval
-                for msgid, interval in self._poll_interval.items():
+                if just_opened:
+                    if self._use_message_interval:
+                        self._configure_message_intervals(ser, enc)
+                    just_opened = False
+                for msgid, interval in poll_interval.items():
                     if now >= next_due[msgid]:
                         self._write(ser, enc.request_message(msgid))
                         # 防止一次循环里补发一堆：若落后超过 3 个周期就重新对齐
@@ -314,6 +348,29 @@ class Px4Node(Node):
         with self._lock:
             self._bytes_out += len(data)
 
+    def _configure_message_intervals(self, ser, enc):
+        """串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控自己按频率发流。
+
+        115200 只有约 11.5 KB/s，必须把 HIGHRES_IMU 关掉；否则 EXTVISION 模式
+        默认的 unlimited 高频 IMU 会把线撑爆。TIMESYNC 固定 10 Hz（100000 us），
+        周期必须与 PX4 的 `configure_stream_local("TIMESYNC", 10.0f)` 一致或更慢。
+        """
+        plan = []
+        for msgid, interval_s in self._poll_interval.items():
+            if interval_s > 0.0:
+                plan.append((msgid, int(round(interval_s * 1_000_000.0))))
+        plan.append((mc.MSG_TIMESYNC, 100000))      # 10 Hz
+        plan.append((mc.MSG_HIGHRES_IMU, -1))       # 关闭，防撑爆 115200
+
+        for msgid, interval_us in plan:
+            self._write(ser, enc.set_message_interval(msgid, interval_us))
+        self.get_logger().info(
+            "SET_MESSAGE_INTERVAL(511) 已配置："
+            + ", ".join(
+                "{}={}".format(mc.msg_name(mid), "off" if ius < 0 else "{}us".format(ius))
+                for mid, ius in plan)
+            + "；已停止 512 高频轮询")
+
     # ------------------------------------------------------------------
     # 上行发送
     # ------------------------------------------------------------------
@@ -332,16 +389,23 @@ class Px4Node(Node):
 
         if self._want_pose and self._vpe_interval > 0.0 and pose is not None:
             if (now - pose_t) <= self._pose_timeout_s and now >= self._next_vpe:
-                px, py, pz, qw, qx, qy, qz = pose
+                px, py, pz, qw, qx, qy, qz, usec = pose
                 x, y, z = frames.map_position_to_px4((px, py, pz))
                 q_px4 = frames.map_attitude_to_px4(
                     frames.quaternion_normalized((qw, qx, qy, qz)))
-                roll, pitch, yaw = frames.quaternion_to_euler(q_px4)
-                usec = int(self.get_clock().now().nanoseconds / 1000)
-                self._write(ser, enc.vision_position_estimate(
-                    usec, x, y, z, roll, pitch, yaw))
+                if self._ev_msg_type == "odometry":
+                    # ODOMETRY 带 reset_counter/quality，协方差默认 NaN：
+                    # 飞控侧 EKF2_EV_NOISE_MD=0 时会退回 EKF2_EVP_NOISE 下限。
+                    self._write(ser, enc.odometry(
+                        usec, x, y, z, q=q_px4,
+                        reset_counter=self._ev_reset_counter, quality=100))
+                    self._odom_sent += 1
+                else:
+                    roll, pitch, yaw = frames.quaternion_to_euler(q_px4)
+                    self._write(ser, enc.vision_position_estimate(
+                        usec, x, y, z, roll, pitch, yaw))
+                    self._vpe_sent += 1
                 self._next_vpe = now + self._vpe_interval
-                self._vpe_sent += 1
 
         if self._want_sp and self._sp_interval > 0.0 and sp is not None:
             if (now - sp_t) <= self._cmd_vel_timeout_s and now >= self._next_sp:
@@ -354,12 +418,26 @@ class Px4Node(Node):
                 alt = self._target_alt
                 use_position_z = (self._alt_mode == "position_z") and not math.isnan(alt)
 
+                # hold_yaw_rad 是 ENU 弧度；有限值才锁航向，NaN 时完全保持原行为。
+                hold_yaw_rad = self._hold_yaw_rad
+                hold_yaw = math.isfinite(hold_yaw_rad)
+                yaw_px4 = frames.map_yaw_to_px4(hold_yaw_rad) if hold_yaw else 0.0
+
                 if use_position_z:
-                    # 高度位置交给飞控定高环；XY 仍是速度；偏航角速度由我们给。
+                    # 高度位置交给飞控定高环；XY 仍是速度。
                     # NED 里 z 向下为正 ⇒ 目标高度 1.8 m 要发 -1.8。
+                    if hold_yaw:
+                        # 固定 yaw 角生效、yaw_rate 忽略：mask = 0x09E3
+                        type_mask = mc.VELOCITY_XY_POSITION_Z_YAW_MASK
+                        yaw_cmd, yaw_rate_cmd = yaw_px4, 0.0
+                        self._yaw_hold_sent += 1
+                    else:
+                        # 偏航角速度由我们给，偏航角忽略：mask = 0x05E3
+                        type_mask = mc.VELOCITY_XY_POSITION_Z_MASK
+                        yaw_cmd, yaw_rate_cmd = 0.0, yr
                     self._write(ser, enc.set_position_target_local_ned(
-                        t_ms, z=-alt, vx=vn, vy=ve, vz=0.0, yaw_rate=yr,
-                        type_mask=mc.VELOCITY_XY_POSITION_Z_MASK))
+                        t_ms, z=-alt, vx=vn, vy=ve, vz=0.0,
+                        yaw=yaw_cmd, yaw_rate=yaw_rate_cmd, type_mask=type_mask))
                     self._sp_pos_z += 1
                 else:
                     if self._alt_mode == "position_z" and not self._warned_no_altitude:
@@ -367,13 +445,22 @@ class Px4Node(Node):
                             "altitude_mode=position_z 但 target_altitude_m 还是 NaN，"
                             "暂时按纯速度模式发（不会升降）")
                         self._warned_no_altitude = True
-                    # 只控速度与偏航角速度：位置/加速度/偏航角全部忽略。
+                    # 只控速度：位置/加速度全部忽略。
                     # ★ 必须用命名好的组合常量，不要手写位或 —— 曾经手写成
                     #   1<<0|1<<2|1<<3|1<<4 = 29，真实含义是 X/Z 位置 + VX/VY 速度被忽略，
                     #   等于「不理会前后左右指令，却把 Y 位置拉到 0」。见 mavlink_codec 注释。
+                    if hold_yaw:
+                        # 固定 yaw 角生效、yaw_rate 忽略：mask = 0x09C7
+                        type_mask = mc.VELOCITY_YAW_MASK
+                        yaw_cmd, yaw_rate_cmd = yaw_px4, 0.0
+                        self._yaw_hold_sent += 1
+                    else:
+                        # 只控速度与偏航角速度：mask = 0x05C7
+                        type_mask = mc.VELOCITY_YAW_RATE_MASK
+                        yaw_cmd, yaw_rate_cmd = 0.0, yr
                     self._write(ser, enc.set_position_target_local_ned(
-                        t_ms, vx=vn, vy=ve, vz=vd, yaw_rate=yr,
-                        type_mask=mc.VELOCITY_YAW_RATE_MASK))
+                        t_ms, vx=vn, vy=ve, vz=vd,
+                        yaw=yaw_cmd, yaw_rate=yaw_rate_cmd, type_mask=type_mask))
                     self._sp_sent += 1
                 self._next_sp = now + self._sp_interval
 
@@ -418,10 +505,17 @@ class Px4Node(Node):
 
     def _on_pose(self, msg):
         q = msg.pose.orientation
+        # ★ 用扫描/定位时刻，而不是发布时刻。MAV_2_MODE=8 的 TIMESYNC 会把这个
+        #   epoch 微秒换算成飞控时基，EKF 才能正确扣除视觉链路延迟。
+        stamp = msg.header.stamp
+        usec = int(stamp.sec) * 1_000_000 + int(stamp.nanosec) // 1000
+        if usec <= 0:
+            usec = int(self.get_clock().now().nanoseconds // 1000)
         with self._lock:
             self._pose = (float(msg.pose.position.x), float(msg.pose.position.y),
                           float(msg.pose.position.z),
-                          float(q.w), float(q.x), float(q.y), float(q.z))
+                          float(q.w), float(q.x), float(q.y), float(q.z),
+                          usec)
             self._pose_t = time.monotonic()
 
     def _on_cmd_vel(self, msg):
@@ -518,6 +612,27 @@ class Px4Node(Node):
                         reason="altitude_mode 只接受 'off' 或 'position_z'")
                 self._alt_mode = mode
                 self.get_logger().info(f"垂直通道模式改为 {mode}")
+            elif prm.name == "hold_yaw_rad":
+                val = float(prm.value)
+                if math.isinf(val):
+                    return SetParametersResult(
+                        successful=False, reason="hold_yaw_rad 只能是有限值或 NaN")
+                self._hold_yaw_rad = val
+                self.get_logger().info(
+                    "固定航向 " + ("已关闭（NaN）" if math.isnan(val)
+                                 else f"改为 {val:.4f} rad(ENU)"))
+            elif prm.name == "ev_msg_type":
+                val = str(prm.value).strip().lower()
+                if val not in ("odometry", "vpe"):
+                    return SetParametersResult(
+                        successful=False, reason="ev_msg_type 只接受 'odometry' 或 'vpe'")
+                self._ev_msg_type = val
+                self.get_logger().info(f"EV 消息类型改为 {val}")
+            elif prm.name == "use_message_interval":
+                # 需要在串口重连时重新发 SET_MESSAGE_INTERVAL；运行中改会让流断掉。
+                return SetParametersResult(
+                    successful=False,
+                    reason="use_message_interval 只能在启动时设置（需重启节点）")
         return SetParametersResult(successful=True)
 
     def snapshot(self) -> dict:
@@ -534,8 +649,13 @@ class Px4Node(Node):
                 "hb": dict(self._hb) if self._hb else None,
                 "lpn": dict(self._lpn) if self._lpn else None,
                 "altitude_mode": self._alt_mode,
+                "ev_msg_type": self._ev_msg_type,
+                "hold_yaw_rad": self._hold_yaw_rad,
+                "vpe_sent": self._vpe_sent,
+                "odom_sent": self._odom_sent,
                 "sp_sent": self._sp_sent,
                 "sp_pos_z": self._sp_pos_z,
+                "yaw_hold_sent": self._yaw_hold_sent,
             }
 
 

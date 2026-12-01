@@ -92,6 +92,42 @@ def test_pure_yaw_attitude_matches_yaw_formula():
         assert angle_close(got_yaw, fr.map_yaw_to_px4(yaw)), f"yaw={yaw}"
 
 
+def test_nose_alignment_enu_to_ned():
+    """机头对齐专项（对应 `EV航向方案_20261130.md` §5）。
+
+    ENU 的 0 rad 是地图 +X（东），NED 的 0 rad 是正北，所以
+    `yaw_ned = π/2 - yaw_enu`：ENU 朝 +X 时 PX4 读到 +90°。
+    """
+    cases = [
+        (0.0, math.pi / 2.0, "ENU +X -> NED +90deg"),
+        (math.pi / 2.0, 0.0, "ENU +Y -> NED 0deg"),
+        (math.pi, -math.pi / 2.0, "ENU 180deg -> NED -90deg"),
+        (-math.pi / 2.0, math.pi, "ENU -90deg -> NED +180deg"),
+    ]
+    for enu_yaw, expected_ned, label in cases:
+        got = fr.map_yaw_to_px4(enu_yaw)
+        assert angle_close(got, expected_ned), f"{label}: {got}"
+
+        # 四元数通路必须与标量公式完全一致（< 1e-9），不能各说各话。
+        q_flu = fr.quaternion_from_euler(0.0, 0.0, enu_yaw)
+        q_frd = fr.map_attitude_to_px4(q_flu)
+        roll, pitch, yaw_q = fr.quaternion_to_euler(q_frd)
+        assert abs(roll) < 1e-9 and abs(pitch) < 1e-9, f"{label}: r/p={roll},{pitch}"
+        err = abs(fr.normalize_angle(yaw_q - fr.map_yaw_to_px4(enu_yaw)))
+        assert err < 1e-9, f"{label}: 四元数 yaw 与 map_yaw_to_px4 差 {err}"
+
+    # 逆时针转 +90/+180/-90 -> NED 减 90/减 180/加 90（不是常数偏移）。
+    base = fr.map_yaw_to_px4(0.0)
+    deltas = [
+        (math.pi / 2.0, -math.pi / 2.0),
+        (math.pi, -math.pi),
+        (-math.pi / 2.0, math.pi / 2.0),
+    ]
+    for enu_delta, ned_delta in deltas:
+        got = fr.normalize_angle(fr.map_yaw_to_px4(enu_delta) - base)
+        assert angle_close(got, ned_delta), f"ENU {enu_delta} -> NED delta {got}"
+
+
 def test_attitude_physical_semantics():
     """机体抬头 10°（FLU pitch=+10°）→ FRD 里 pitch=-10°、yaw=+90°。
 

@@ -30,5 +30,15 @@ map_coordinate_node:
     max_pose_linear_speed_m_s: 1.20
     max_pose_yaw_rate_rad_s: 2.25
 
+    # 飞行中短暂跳变后的稳态自恢复。
+    # true：跳变后只发 valid=false 让飞机原地悬停等待；若新位姿仍在
+    #       max_absolute_position_m 范围内且连续稳定 inflight_recovery_stable_sec
+    #       秒，则重新锚定连续性基准并恢复 valid=true（不会永久锁死任务）。
+    # false：保持旧行为，飞行中跳变后一直失效到落地/重启。
+    allow_inflight_recovery: true
+    # 飞行中恢复所需的连续稳定时长（秒），必须 > 0。
+    # 更短恢复更快但更容易被错误轨迹骗过；0.5 s 与起飞前基准一致。
+    inflight_recovery_stable_sec: 0.5
+
     # true：每秒打印一次 x、y、yaw，方便联调；正式运行可改为 false。
     print_coordinates: true

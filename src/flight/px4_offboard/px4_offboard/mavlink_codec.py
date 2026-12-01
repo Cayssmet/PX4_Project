@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""mavlink_codec.py —— 零依赖的 MAVLink v1 编解码（只实现本项目用到的消息）。
+"""mavlink_codec.py —— 零依赖的 MAVLink v1/v2 编解码（只实现本项目用到的消息）。
 
 为什么不用 pymavlink
 --------------------
@@ -11,6 +11,8 @@
 * `HEARTBEAT` 与 `COMMAND_LONG` 组帧与 pymavlink 输出**完全一致**
 * `PARAM_REQUEST_READ` 的字段顺序是 `<hBB16s`（按类型大小降序重排）
 * 收到过 `COMMAND_ACK`、`PARAM_VALUE`、`LOCAL_POSITION_NED`、`DISTANCE_SENSOR`
+* `ODOMETRY` 的 v2 帧与 pymavlink 2.4.50 的 `common.MAVLink_odometry_message`
+  逐字节一致（含 `frame_id`/`child_frame_id`，CRC extra = 91）
 
 两个反复踩过的坑（写在这里就不用再踩）
 --------------------------------------
@@ -33,6 +35,8 @@ MAVLink 1.0 按**字段类型大小降序**排列，同尺寸保持 XML 里的�
 from __future__ import annotations
 
 import struct
+
+NAN = float("nan")
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -57,26 +61,35 @@ MSG_COMMAND_LONG = 76
 MSG_COMMAND_ACK = 77
 MSG_SET_POSITION_TARGET_LOCAL_NED = 84
 MSG_VISION_POSITION_ESTIMATE = 102
+MSG_HIGHRES_IMU = 105
+MSG_TIMESYNC = 111
 MSG_ESTIMATOR_STATUS = 230
 MSG_EXTENDED_SYS_STATE = 245
 MSG_STATUSTEXT = 253
+MSG_ODOMETRY = 331
 
 # CRC_EXTRA：每条消息一个常数，参与校验。抄错一位飞控就会静默丢弃帧。
 # 这里的值都是已经在真机上验证过能正常收发的。
+#
+# ★ 331(ODOMETRY) = 91，不是旧规范里的 236。pymavlink 2.4.50 的 common.py
+#   与 PX4 1.17 的 mavlink_receiver 都已在 ODOMETRY 里加入
+#   frame_id / child_frame_id 两个 uint8 字段，消息定义变了 CRC extra 就必须变。
+#   仍按 236 发出去的帧会被飞控静默丢弃。
 CRC_EXTRA = {
     0: 50, 1: 124, 11: 89, 20: 214, 21: 159, 22: 220, 23: 168, 24: 24,
     30: 39, 31: 246, 32: 185, 33: 104, 36: 222, 62: 183, 65: 118,
     74: 20, 76: 152, 77: 143, 82: 49, 84: 143, 85: 140,
     102: 158, 105: 93, 106: 138, 111: 34, 132: 85, 141: 47, 147: 154,
-    230: 163, 245: 130, 253: 83, 331: 236,
+    230: 163, 245: 130, 253: 83, 331: 91,
 }
 
 MSG_NAME = {
     0: "HEARTBEAT", 11: "SET_MODE", 20: "PARAM_REQUEST_READ", 22: "PARAM_VALUE",
     23: "PARAM_SET", 30: "ATTITUDE", 32: "LOCAL_POSITION_NED", 76: "COMMAND_LONG",
     77: "COMMAND_ACK", 84: "SET_POSITION_TARGET_LOCAL_NED",
-    102: "VISION_POSITION_ESTIMATE", 230: "ESTIMATOR_STATUS",
-    245: "EXTENDED_SYS_STATE", 253: "STATUSTEXT",
+    102: "VISION_POSITION_ESTIMATE", 105: "HIGHRES_IMU", 111: "TIMESYNC",
+    230: "ESTIMATOR_STATUS", 245: "EXTENDED_SYS_STATE", 253: "STATUSTEXT",
+    331: "ODOMETRY",
 }
 
 
@@ -98,7 +111,9 @@ MAV_RESULT = {
 MAV_CMD_DO_SET_MODE = 176
 MAV_CMD_COMPONENT_ARM_DISARM = 400
 MAV_CMD_REQUEST_MESSAGE = 512
-MAV_CMD_SET_MESSAGE_INTERVAL = 244
+# ★ 511 是命令号；244 是 SET_MESSAGE_INTERVAL 自己的消息 ID，不是命令号。
+#   历史代码把 244 填进 command 字段，PX4 只回 UNSUPPORTED，流频率一直没配成。
+MAV_CMD_SET_MESSAGE_INTERVAL = 511
 MAV_CMD_RUN_PREARM_CHECKS = 401
 
 # PX4 custom_mode 拆解：bit16-23 主模式，bit24-31 子模式
@@ -128,6 +143,13 @@ LANDED_STATE = {
 # MAV_FRAME
 MAV_FRAME_LOCAL_NED = 1
 MAV_FRAME_LOCAL_OFFSET_NED = 7
+MAV_FRAME_LOCAL_FRD = 20
+
+# MAV_ESTIMATOR_TYPE（值来自 pymavlink dialects.v20.common）
+MAV_ESTIMATOR_TYPE_UNKNOWN = 0
+MAV_ESTIMATOR_TYPE_NAIVE = 1
+MAV_ESTIMATOR_TYPE_VISION = 2
+MAV_ESTIMATOR_TYPE_VIO = 3
 
 # ---------------------------------------------------------------------------
 # POSITION_TARGET_TYPEMASK
@@ -167,7 +189,7 @@ ACC_IGNORE = AX_IGNORE | AY_IGNORE | AZ_IGNORE         # 0x1C0
 #: = POS_IGNORE(0x007) | ACC_IGNORE(0x1C0) | YAW_IGNORE(0x400) = **0x05C7**
 VELOCITY_YAW_RATE_MASK = POS_IGNORE | ACC_IGNORE | YAW_IGNORE
 
-#: 只控速度 + 偏航角（不用 yaw_rate 时才用这条）= 0x0DC7
+#: 只控速度 + 偏航角（不用 yaw_rate 时才用这条）= 0x09C7
 VELOCITY_YAW_MASK = POS_IGNORE | ACC_IGNORE | YAW_RATE_IGNORE
 
 #: 混合：水平速度由我们给，**高度位置交给 PX4 自己的定高环**。
@@ -177,6 +199,14 @@ VELOCITY_YAW_MASK = POS_IGNORE | ACC_IGNORE | YAW_RATE_IGNORE
 #: 是**逐轴**把 ignore 位翻成 NaN 的，所以「Z 用位置、XY 用速度」这种混合合法。
 VELOCITY_XY_POSITION_Z_MASK = (X_IGNORE | Y_IGNORE | VZ_IGNORE
                                | ACC_IGNORE | YAW_IGNORE)
+
+#: 固定航向版：XY 速度 + Z 高度位置 + **yaw 角生效**、yaw_rate 忽略。
+#: = X|Y|VZ|ACC|YAW_RATE = 1|2|32|0x1C0|0x800 = **0x09E3**
+#:
+#: ★ 任务单 T-002 曾把本常量写成 0x0DE3，但那个值 = 0x09E3 | YAW_IGNORE(0x400)，
+#:   会把我们辛苦换算出来的固定 yaw **丢掉**，与「锁死航向」正好相反。以位定义为准。
+VELOCITY_XY_POSITION_Z_YAW_MASK = (X_IGNORE | Y_IGNORE | VZ_IGNORE
+                                   | ACC_IGNORE | YAW_RATE_IGNORE)
 
 
 # MAV_PARAM_TYPE
@@ -212,7 +242,11 @@ def crc_calc(data: bytes, extra: int) -> int:
 
 
 class MavlinkEncoder:
-    """组 MAVLink v1 帧。seq 自增（飞控不严格要求连续，但便于抓包对帧）。"""
+    """组 MAVLink v1/v2 帧。seq 自增（飞控不严格要求连续，但便于抓包对帧）。
+
+    `pack()` 出 v1（COMMAND_LONG / HEARTBEAT 等沿用已验证的字节）；
+    `pack_v2()` 出 v2（ODOMETRY 必须用 v2，才能带 233 字节的大载荷）。
+    """
 
     def __init__(self, sysid: int = DEFAULT_SYSID, compid: int = DEFAULT_COMPID):
         self.sysid = sysid
@@ -234,6 +268,38 @@ class MavlinkEncoder:
         crc = crc_calc(hdr + payload, extra)
         return bytes([MAVLINK_STX_V1]) + hdr + payload + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
 
+    def pack_v2(self, msgid: int, payload: bytes) -> bytes:
+        """组 MAVLink v2 帧（10 字节头 + 尾部零裁剪 + CRC-16/MCRF4XX）。
+
+        ★ v2 允许把载荷尾部的 0 字节裁掉，但**至少保留 1 字节**
+        （pymavlink `_pack()`: `while plen > 1 and payload[plen-1] == 0`）。
+        裁掉的字节也参与 CRC，所以必须先裁再算，顺序不能反。
+        """
+        extra = CRC_EXTRA.get(msgid)
+        if extra is None:
+            raise KeyError(f"消息 {msgid} 没有 CRC_EXTRA，先补表再用")
+        payload = bytes(payload)
+        if len(payload) > 255:
+            raise ValueError(f"v2 载荷最多 255 字节，当前 {len(payload)}")
+        plen = len(payload)
+        while plen > 1 and payload[plen - 1] == 0:
+            plen -= 1
+        payload = payload[:plen]
+        hdr = bytes([
+            len(payload) & 0xFF,
+            0,                      # incompat_flags
+            0,                      # compat_flags
+            self.seq & 0xFF,
+            self.sysid & 0xFF,
+            self.compid & 0xFF,
+            msgid & 0xFF,
+            (msgid >> 8) & 0xFF,
+            (msgid >> 16) & 0xFF,
+        ])
+        self.seq = (self.seq + 1) & 0xFF
+        crc = crc_calc(hdr + payload, extra)
+        return bytes([MAVLINK_STX_V2]) + hdr + payload + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+
     # ---- 具体消息 ----
 
     def heartbeat(self, mav_type: int = 6, autopilot: int = 8) -> bytes:
@@ -251,13 +317,23 @@ class MavlinkEncoder:
         return self.pack(MSG_COMMAND_LONG, payload)
 
     def request_message(self, msgid: int) -> bytes:
-        """`MAV_CMD_REQUEST_MESSAGE`：点名要一条消息。
+        """`MAV_CMD_REQUEST_MESSAGE(512)`：点名要一条消息（one-shot）。
 
-        ★ 这是本项目在 MAVLink 上的**核心机制**：`SET_MESSAGE_INTERVAL(244)`
-        在 PX4 1.17 上回 UNSUPPORTED，而 512 回 ACCEPTED 且每次都能拉出一条，
-        所以我们用「定时点名」代替「设置流频率」，频率由我们自己控。
+        ★ 历史实现把 `SET_MESSAGE_INTERVAL` 的命令号误写成 244，PX4 回
+        UNSUPPORTED，所以一直靠 512 定时点名代替设置流频率。现在命令号已修正
+        为 511，`use_message_interval=True` 时可以直接让飞控按固定频率发流，
+        不再需要高频 512 轮询（那个 ACK 本身也占带宽）。
         """
         return self.command_long(MAV_CMD_REQUEST_MESSAGE, float(msgid))
+
+    def set_message_interval(self, msgid: int, interval_us: int) -> bytes:
+        """`MAV_CMD_SET_MESSAGE_INTERVAL(511)`：设置某条消息的发送间隔。
+
+        param1 = 消息 ID，param2 = 间隔（微秒）；-1 表示关闭该消息。
+        这是命令（COMMAND_LONG），不是一条独立消息 —— 244 是消息 ID，不是命令号。
+        """
+        return self.command_long(MAV_CMD_SET_MESSAGE_INTERVAL,
+                                 float(msgid), float(interval_us))
 
     def param_request_read(self, name: str) -> bytes:
         pid = name.encode("ascii")[:16].ljust(16, b"\x00")
@@ -284,9 +360,59 @@ class MavlinkEncoder:
         """`VISION_POSITION_ESTIMATE`(102)：PX4 会把它当外部视觉位姿（FRD 系）。
 
         v1 只有 32 字节（不含协方差）。PX4 的 `EKF2_EV_CTRL=1` 只用水平位置。
+        保留此方法向下兼容；新代码优先用 `odometry()`。
         """
         return self.pack(MSG_VISION_POSITION_ESTIMATE,
                          struct.pack("<Q6f", int(usec), x, y, z, roll, pitch, yaw))
+
+    def odometry(self, time_usec: int, x: float, y: float, z: float,
+                 q=(1.0, 0.0, 0.0, 0.0),
+                 vx: float = NAN, vy: float = NAN, vz: float = NAN,
+                 rollspeed: float = NAN, pitchspeed: float = NAN,
+                 yawspeed: float = NAN,
+                 pose_covariance=None, velocity_covariance=None,
+                 frame_id: int = MAV_FRAME_LOCAL_FRD,
+                 child_frame_id: int = MAV_FRAME_LOCAL_FRD,
+                 reset_counter: int = 0,
+                 estimator_type: int = MAV_ESTIMATOR_TYPE_VISION,
+                 quality: int = 100) -> bytes:
+        """`ODOMETRY`(331)：MAVLink v2，PX4 的外部视觉/里程计输入。
+
+        载荷 233 字节（`<Q55fBBBBb`，按类型大小降序，数组内部保持原顺序）：
+        time_usec, x/y/z, q(w,x,y,z), vx/vy/vz, rollspeed/pitchspeed/yawspeed,
+        pose_covariance[21], velocity_covariance[21],
+        frame_id, child_frame_id, reset_counter, estimator_type, quality。
+
+        `frame_id=child_frame_id=MAV_FRAME_LOCAL_FRD(20)`：PX4 1.17 的
+        `handle_message_odometry()` 会按这两个字段判断位置/速度参考系。
+        `estimator_type=MAV_ESTIMATOR_TYPE_VISION(2)`：pymavlink 里 VISION 是 **2**，
+        3 是 VIO；传错会被 PX4 记 `unsupported estimator_type` 并整条丢弃。
+
+        协方差默认 `None` -> 21 个 NaN。PX4 侧只要 `EKF2_EV_NOISE_MD=0`，就会忽略
+        NaN 协方差、改用 `EKF2_EVP_NOISE` 参数当下限；若填 0 反而会被当成
+        「零方差、极可信」。
+        """
+        q = tuple(float(v) for v in q)
+        if len(q) != 4:
+            raise ValueError("q 必须是 (qw, qx, qy, qz) 四个数")
+
+        def _cov(name, cov):
+            if cov is None:
+                return (NAN,) * 21
+            cov = tuple(float(v) for v in cov)
+            if len(cov) != 21:
+                raise ValueError(f"{name} 必须是 21 个 float")
+            return cov
+
+        pose_cov = _cov("pose_covariance", pose_covariance)
+        vel_cov = _cov("velocity_covariance", velocity_covariance)
+        payload = struct.pack(
+            "<Q55fBBBBb", int(time_usec), x, y, z,
+            q[0], q[1], q[2], q[3],
+            vx, vy, vz, rollspeed, pitchspeed, yawspeed,
+            *pose_cov, *vel_cov,
+            frame_id, child_frame_id, reset_counter, estimator_type, quality)
+        return self.pack_v2(MSG_ODOMETRY, payload)
 
     def set_position_target_local_ned(self, time_boot_ms: int,
                                       x: float = 0.0, y: float = 0.0, z: float = 0.0,

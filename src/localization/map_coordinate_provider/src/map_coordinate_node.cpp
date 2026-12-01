@@ -48,6 +48,10 @@ public:
       declare_parameter<double>("max_pose_linear_speed_m_s", 1.20);
     max_pose_yaw_rate_rad_s_ =
       declare_parameter<double>("max_pose_yaw_rate_rad_s", 2.25);
+    // 飞行中短暂跳变后的稳态自恢复：默认开启，0.5 s 内位姿连续可信才重新锚定。
+    allow_inflight_recovery_ = declare_parameter<bool>("allow_inflight_recovery", true);
+    inflight_recovery_stable_sec_ =
+      declare_parameter<double>("inflight_recovery_stable_sec", 0.5);
     print_coordinates_ = declare_parameter<bool>("print_coordinates", true);
 
     validate_parameters();
@@ -62,7 +66,8 @@ public:
     valid_publisher_ = create_publisher<std_msgs::msg::Bool>(
       "/map/current_pose_valid", 10);
 
-    // 只允许在起飞前重新建立位姿连续性基准。飞行阶段发生跳变时仍保持失效。
+    // 起飞前可重建连续性基准；飞行中短暂跳变也可按参数在稳定后自恢复，
+    // 避免一次雷达倾斜/时钟抖动把整场任务永久锁死。
     auto phase_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     phase_subscription_ = create_subscription<std_msgs::msg::String>(
       "/competition/phase", phase_qos,
@@ -101,6 +106,11 @@ private:
       !std::isfinite(max_pose_yaw_rate_rad_s_) || max_pose_yaw_rate_rad_s_ <= 0.0)
     {
       throw std::invalid_argument("位姿连续性保护参数必须是大于0的有限数值");
+    }
+    if (!std::isfinite(inflight_recovery_stable_sec_) ||
+      inflight_recovery_stable_sec_ <= 0.0)
+    {
+      throw std::invalid_argument("inflight_recovery_stable_sec 必须是大于0的有限数值");
     }
   }
 
@@ -236,9 +246,18 @@ private:
   bool recover_preflight_baseline(
     double x, double y, double yaw, const rclcpp::Time & transform_time)
   {
-    if (!preflight_phase()) {
-      recovery_candidate_available_ = false;
-      return false;
+    const bool preflight = preflight_phase();
+
+    // 飞行中默认也允许恢复，但必须先满足两个条件：
+    //   ① 开关打开；② 新位姿仍在合法场地范围内（调用方已检查，这里再兜底）。
+    // 只发 valid=false 让飞机原地悬停等待，不永久锁死任务。
+    if (!preflight) {
+      if (!allow_inflight_recovery_ ||
+        !absolute_position_is_plausible(x, y, max_absolute_position_m_))
+      {
+        recovery_candidate_available_ = false;
+        return false;
+      }
     }
 
     if (!recovery_candidate_available_) {
@@ -257,6 +276,8 @@ private:
         max_pose_step_m_, max_pose_yaw_step_rad_, max_pose_linear_speed_m_s_,
         max_pose_yaw_rate_rad_s_))
     {
+      // 候选窗口内又发生一次跳变：从这一帧重新计时，不能把两次跳变
+      // 之间那段“稳定”误当成恢复条件。
       recovery_start_time_ = transform_time;
     }
 
@@ -264,14 +285,17 @@ private:
     recovery_y_ = y;
     recovery_yaw_ = yaw;
     recovery_transform_time_ = transform_time;
-    if ((transform_time - recovery_start_time_).seconds() < 0.5) {
+
+    const double required_stable_seconds = preflight ? 0.5 : inflight_recovery_stable_sec_;
+    const double stable_seconds = (transform_time - recovery_start_time_).seconds();
+    if (stable_seconds < required_stable_seconds) {
       return false;
     }
 
     RCLCPP_WARN(
       get_logger(),
-      "起飞前TF已连续稳定0.5秒，重新建立位姿连续性基准：x=%.3f y=%.3f yaw=%.3f",
-      x, y, yaw);
+      "%sTF已连续稳定%.2f秒，重新建立位姿连续性基准：x=%.3f y=%.3f yaw=%.3f",
+      preflight ? "起飞前" : "飞行中", stable_seconds, x, y, yaw);
     last_pose_accepted_ = false;
     recovery_candidate_available_ = false;
     return true;
@@ -286,6 +310,8 @@ private:
   double max_pose_yaw_step_rad_{0.15};
   double max_pose_linear_speed_m_s_{1.20};
   double max_pose_yaw_rate_rad_s_{2.25};
+  bool allow_inflight_recovery_{true};
+  double inflight_recovery_stable_sec_{0.5};
   bool print_coordinates_{true};
   bool last_pose_accepted_{false};
   double last_x_{0.0};
