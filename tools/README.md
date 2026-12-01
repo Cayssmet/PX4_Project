@@ -29,7 +29,7 @@ $env:PYTHONPATH="D:\09_PX4\PX4_Project\tools\.pylibs"
 | 依赖 | 被谁用 |
 | --- | --- |
 | `pymavlink` | 所有 `px4_*.py`（除 `px4_link_quality.py`）、`health_probe.py`、`mavlink_probe.py`、`tlog_scan*.py` |
-| `pyserial` | `px4_link_quality.py`、`k230_rate_probe.py`、`mavlink_usb_udp_bridge.py` |
+| `pyserial` | `px4_link_quality.py`、`k230_rate_probe.py`、`mavlink_usb_udp_bridge.py`、`px4_mag_cal.py`（`mavutil.mavserial` 需要） |
 | `pyulog` + `numpy` | 所有 `ulog_*.py` |
 | **纯标准库** | `proto_selftest.py`、`pos_link_sim.py`、`verify_frames.py` 之外的坐标库 |
 
@@ -67,6 +67,7 @@ $env:PYTHONPATH="D:\09_PX4\PX4_Project\tools\.pylibs"
 | `px4_gyrocal_test.py` | 陀螺仪标定「到底跑没跑」的**数值判据**：标定前后读 `CAL_GYRO*_XOFF/YOFF/ZOFF` 比数值，完全不依赖日志 | 3000 行日志也判不出的问题，用这个 8 秒判定 |
 | `px4_motor_mag_test.py` | 拆桨电机磁干扰量化：`ACTUATOR_TEST` 驱动四电机，同时看 `SCALED_IMU` 的 \|B\| 与 EKF `mag_ratio` | ★ **必须拆桨**。这版固件不认 `MAV_CMD_DO_MOTOR_TEST(209)`，走 commander 的 `ACTUATOR_TEST` |
 | `px4_ftp_pull.py` | 经 MAVLink FTP 从飞控 SD 卡拉 `.ulg` | `python3 tools/px4_ftp_pull.py COM9 /fs/microsd/log/sess107/log100.ulg ./log100.ulg` |
+| `px4_mag_cal.py` | 罗盘六面标定：检测到机体确实在转才下发 `PREFLIGHT_CALIBRATION(param2=1)`，避开 PX4「35 s 内必须检测到旋转」的对时问题；标定前后对比 `CAL_MAG0_*` 判定是否真的写入 | `python3 tools/px4_mag_cal.py COM9 --auto-start --rotate 60`<br>串口走 `mavutil.mavserial()`（**不要**用 `mavlink_connection('COM9')`，会把串口当文件） |
 
 ---
 
