@@ -335,6 +335,14 @@ class MavlinkEncoder:
         return self.command_long(MAV_CMD_SET_MESSAGE_INTERVAL,
                                  float(msgid), float(interval_us))
 
+    def timesync(self, tc1: int, ts1: int) -> bytes:
+        """`TIMESYNC(111)`：时间同步应答（单位纳秒）。
+
+        收到飞控发来的 `tc1 == 0` 时，填入本机当前时间 `tc1 = now_ns`、原样带回 `ts1`
+        立刻回包，PX4 内部的 `MavlinkTimesync` 才会收敛并正确换算 ODOMETRY 时间戳。
+        """
+        return self.pack(MSG_TIMESYNC, struct.pack("<qq", int(tc1), int(ts1)))
+
     def param_request_read(self, name: str) -> bytes:
         pid = name.encode("ascii")[:16].ljust(16, b"\x00")
         return self.pack(MSG_PARAM_REQUEST_READ, struct.pack("<hBB16s", -1, 1, 1, pid))
@@ -594,6 +602,13 @@ def decode_statustext(payload: bytes) -> dict:
     severity = payload[0] if payload else 0
     text = payload[1:51].split(b"\x00")[0].decode("utf-8", errors="replace")
     return {"severity": severity, "text": text}
+
+
+def decode_timesync(payload: bytes) -> dict:
+    """`TIMESYNC(111)` 解码：v2 可能对尾部 0 做裁剪，先补齐 16 字节。"""
+    padded = payload.ljust(16, b"\x00")[:16]
+    tc1, ts1 = struct.unpack("<qq", padded)
+    return {"tc1": tc1, "ts1": ts1}
 
 
 def decode_estimator_status(payload: bytes) -> dict:

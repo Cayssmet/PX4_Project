@@ -298,7 +298,9 @@ class Px4Node(Node):
             # 结果每秒重连几十次、每次丢帧，状态永远判不新鲜。现在按瞬时错误处理：
             # 少量连续出现只睡一下继续读，连续 25 次以上才认定真掉线。
             try:
-                chunk = ser.read(4096)
+                # 有缓冲字节立即全读，无字节只等 1 字节（timeout=10ms），避免
+                # `read(4096)` 每次白睡满 10ms 把 TIMESYNC RTT 顶过 PX4 10ms 门限。
+                chunk = ser.read(ser.in_waiting or 1)
                 read_errors = 0
             except Exception as exc:  # noqa: BLE001
                 read_errors += 1
@@ -327,6 +329,15 @@ class Px4Node(Node):
                     self._bytes_in += len(chunk)
                 for msgid, payload, crc_ok in parser.feed(chunk):
                     if crc_ok is False:
+                        continue
+                    if msgid == mc.MSG_TIMESYNC:
+                        ts = mc.decode_timesync(payload)
+                        if ts["tc1"] == 0:
+                            try:
+                                now_ns = int(self.get_clock().now().nanoseconds)
+                                self._write(ser, enc.timesync(now_ns, ts["ts1"]))
+                            except Exception:  # noqa: BLE001
+                                pass
                         continue
                     self._dispatch(msgid, payload)
 

@@ -316,6 +316,22 @@ def test_velocity_xy_position_z_yaw_mask():
     assert m & mc.FORCE_SET == 0
 
 
+def test_timesync_golden_and_roundtrip():
+    """TIMESYNC(111) 与 pymavlink 逐字节一致，且兼容 v2 尾部零裁剪解码。"""
+    enc = mc.MavlinkEncoder(sysid=255, compid=190)
+    frame = enc.timesync(1700000000123456000, 987654321000)
+    golden = bytes.fromhex("fe1000ffbe6f00ca853dfe9c971768f3c8f4e50000000d78")
+    assert frame == golden
+    mid, payload, ok = mc.MavlinkParser().feed(frame)[0]
+    assert mid == mc.MSG_TIMESYNC and ok is True
+    d = mc.decode_timesync(payload)
+    assert d["tc1"] == 1700000000123456000 and d["ts1"] == 987654321000
+    # 模拟 v2 尾零裁剪（tc1=0, ts1=1000 -> 仅前 10 字节非零）
+    trimmed = struct.pack("<qq", 0, 1000).rstrip(b"\x00")
+    d2 = mc.decode_timesync(trimmed)
+    assert d2["tc1"] == 0 and d2["ts1"] == 1000
+
+
 def test_velocity_mask_is_not_the_old_buggy_value():
     """回归钉子：曾经算出来的 29 (0b11101) 是错的，任何再手写位或的写法都要被这条挡住。"""
     old_buggy = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4)     # 29
