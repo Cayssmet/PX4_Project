@@ -26,17 +26,39 @@ px4_node:
 
     print_status: true           # 打印 ACK 与飞控 STATUSTEXT
 
+    # ---- 自动控制命令通道（v4 / T-003）----
+    # uav_interfaces/msg/FlightCommand：PREARM / SET_OFFBOARD / ARM / LAND /
+    # DISARM / STOP_STREAM / RESET_OVERRIDE。
+    # enable_uplink=false 时收到任何命令都只告警、拒绝下发串口。
+    command_topic: "/flight/command"
+
     # ---- EV 上行（安全底线：默认关闭，必须显式改 true 才发控制量）----
     enable_uplink: false
     # EV 位姿消息类型：
     #   odometry = ODOMETRY(331)，带 frame_id/协方差/reset_counter/quality（推荐）
     #   vpe      = VISION_POSITION_ESTIMATE(102)，旧链路向下兼容
     ev_msg_type: "odometry"
+    send_vision_position: true   # enable_uplink=true 时才生效
+    send_setpoint: true          # enable_uplink=true 时才生效
+    vision_position_estimate_hz: 30.0
+    setpoint_hz: 10.0            # 必须 ≥2 Hz；低于 PX4 COM_OF_LOSS_T 会掉 Offboard
+    pose_topic: "/map/current_pose"
+    cmd_vel_topic: "/pid/cmd_vel"
+    pose_timeout_ms: 300.0       # EV 位姿过期即停发，绝不喂旧值
+    cmd_vel_timeout_ms: 300.0
+
     # true：串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控按固定频率发
     # LOCAL_POSITION_NED/ATTITUDE/EXTENDED_SYS_STATE/ESTIMATOR_STATUS/TIMESYNC，
     # 并关闭 HIGHRES_IMU、停止高频 REQUEST_MESSAGE(512) 轮询。
-    # 需要飞控 MAV_2_MODE=8(EXTVISION)；运行中改此项无效，必须重启节点。
+    # 已在 MAV_2_MODE=7(Minimal) 真机验证 ACCEPTED；运行中改此项无效，必须重启节点。
     use_message_interval: false
+
+    # ---- 垂直通道 / 航向 ----
+    # v4 固定「XY 速度 + Z 位置 + 固定 yaw」交 PX4 定高/定航向环：
+    #   altitude_mode="position_z"，mask=0x09E3（hold_yaw 有限时）。
+    # 目标高度通常由 FlightCommand.target_altitude_m 下发；这里只给初始值。
+    altitude_mode: "position_z"
+    target_altitude_m: .nan
     # 固定航向锁死（ENU 弧度）：有限值 = 忽略 yaw_rate 并锁死该航向；
     # .nan = 保持原有 yaw_rate 行为不变（默认）。
     hold_yaw_rad: .nan

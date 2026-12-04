@@ -17,6 +17,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from px4_offboard import mavlink_codec as mc  # noqa: E402
 
+try:  # 本机验收环境有 pymavlink；树莓派上允许跳过逐字节对照，其余测试照跑
+    from pymavlink.dialects.v10 import common as _px_common
+except Exception:  # noqa: BLE001
+    _px_common = None
+
+
+def _px_command_long(seq, command, p1=0.0, p2=0.0, p3=0.0, p4=0.0):
+    """用 pymavlink 2.4.50 生成 COMMAND_LONG 参考帧（v1，sys=255 comp=190）。"""
+    mav = _px_common.MAVLink(None, srcSystem=255, srcComponent=190)
+    mav.seq = seq
+    msg = _px_common.MAVLink_command_long_message(
+        target_system=1, target_component=1, command=command, confirmation=0,
+        param1=p1, param2=p2, param3=p3, param4=p4,
+        param5=0.0, param6=0.0, param7=0.0)
+    return msg.pack(mav)
+
 # pymavlink 2.4.50 生成的参考帧（sysid=255 compid=190）
 GOLDEN_HEARTBEAT = bytes.fromhex("fe0900ffbe000000000006080004034921")
 # COMMAND_LONG(76) v1，seq=1，command=511，p1=32，p2=50000
@@ -61,6 +77,60 @@ def test_set_message_interval_command_number():
     enc = mc.MavlinkEncoder(sysid=255, compid=190)
     enc.heartbeat()
     assert enc.set_message_interval(32, 50000) == GOLDEN_CMD_SET_INTERVAL
+
+
+def test_do_set_mode_matches_pymavlink():
+    """`DO_SET_MODE(176)` 必须与 pymavlink 逐字节一致。"""
+    if _px_common is None:
+        print("  SKIP  test_do_set_mode_matches_pymavlink（无 pymavlink）")
+        return
+    enc = mc.MavlinkEncoder(sysid=255, compid=190)
+    frame = enc.do_set_mode(6, 0)
+    assert frame == _px_command_long(0, 176, 1.0, 6.0, 0.0)
+    assert frame[0] == mc.MAVLINK_STX_V1
+    assert frame[5] == mc.MSG_COMMAND_LONG
+
+    frame_land = enc.do_set_mode(4, 6)
+    assert frame_land == _px_command_long(1, 176, 1.0, 4.0, 6.0)
+    assert frame_land != frame
+
+    mid, payload, ok = mc.MavlinkParser().feed(frame_land)[0]
+    assert mid == mc.MSG_COMMAND_LONG and ok is True
+    p1, p2, p3, p4 = struct.unpack("<4f", payload[:16])
+    command, target_system, target_component, confirmation = \
+        struct.unpack("<HBBB", payload[28:33])
+    assert (p1, p2, p3, p4) == (1.0, 4.0, 6.0, 0.0)
+    assert command == mc.MAV_CMD_DO_SET_MODE == 176
+    assert (target_system, target_component, confirmation) == (1, 1, 0)
+
+
+def test_arm_disarm_matches_pymavlink():
+    """`COMPONENT_ARM_DISARM(400)` 解锁/上锁均需逐字节一致。"""
+    if _px_common is None:
+        print("  SKIP  test_arm_disarm_matches_pymavlink（无 pymavlink）")
+        return
+    enc = mc.MavlinkEncoder(sysid=255, compid=190)
+    arm = enc.arm_disarm(True)
+    disarm = enc.arm_disarm(False)
+    assert arm == _px_command_long(0, 400, 1.0, 0.0)
+    assert disarm == _px_command_long(1, 400, 0.0, 0.0)
+
+    _, arm_payload, _ = mc.MavlinkParser().feed(arm)[0]
+    p1, p2 = struct.unpack("<2f", arm_payload[:8])
+    command = struct.unpack("<H", arm_payload[28:30])[0]
+    assert (p1, p2) == (1.0, 0.0), "p2 必须恒为 0，绝不能有 21196 空中强上锁"
+    assert command == mc.MAV_CMD_COMPONENT_ARM_DISARM == 400
+
+
+def test_arm_disarm_rejects_force_magic_value():
+    """★ 安全钉子：`arm_disarm` 只接受 bool，传 21196 必须直接拒绝。"""
+    enc = mc.MavlinkEncoder()
+    for bad in (21196, 1, 0, "true", None):
+        try:
+            enc.arm_disarm(bad)
+        except TypeError:
+            continue
+        raise AssertionError(f"arm_disarm({bad!r}) 应抛 TypeError")
 
 
 def test_set_message_interval_fields():

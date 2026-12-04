@@ -5,8 +5,8 @@
   <version>3.2.0</version>
   <description>
     树莓派 ↔ PX4 的 MAVLink 桥：零依赖 MAVLink 编解码、ENU/FLU ↔ NED/FRD 坐标换算、
-    以及把飞控状态整理成 /flight/status 的只读节点。
-    不含任何 uXRCE-DDS 代码（那条路线在 v3.0.0 已因带宽问题放弃）。
+    /flight/status 状态发布，以及 /flight/command 自动切 Offboard/解锁/降落与人工接管
+    永久熔断。不含任何 uXRCE-DDS 代码（那条路线在 v3.0.0 已因带宽问题放弃）。
   </description>
 
   <maintainer email="calxn29@qq.com">Cayssmet</maintainer>

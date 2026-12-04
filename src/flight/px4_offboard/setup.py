@@ -19,7 +19,7 @@ setup(
     zip_safe=True,
     maintainer="Cayssmet",
     maintainer_email="calxn29@qq.com",
-    description="树莓派 ↔ PX4 的 MAVLink 桥（零依赖编解码 + 坐标换算 + 只读状态节点）",
+    description="树莓派 ↔ PX4 的 MAVLink 桥（零依赖编解码 + 坐标换算 + 自动控制与人工熔断）",
     license="MIT",
     tests_require=["pytest"],
     entry_points={

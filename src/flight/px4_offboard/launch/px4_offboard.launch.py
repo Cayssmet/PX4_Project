@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""启动 px4_node（只读）。
+"""启动 px4_node。
+
+默认 `enable_uplink=false`（只读遥测）。需要自动控制时在参数文件里显式改
+`enable_uplink: true`，或启动后 `ros2 param set /px4_node enable_uplink true`
+**不会**生效（该参数只在构造时读取），必须重启节点。
 
 用法：
     ros2 launch px4_offboard px4_offboard.launch.py
@@ -37,7 +41,8 @@ def generate_launch_description():
             "params_file", default_value=default_params,
             description="参数文件"),
 
-        LogInfo(msg=["px4_offboard 只读模式：不发任何控制量。设备=",
+        LogInfo(msg=["px4_offboard：默认 enable_uplink=false（只读），"
+                     "自动控制需在参数文件中显式开启。设备=",
                      serial_device, " 波特率=", baud]),
 
         Node(

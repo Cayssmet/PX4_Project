@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.8)
-project(uav_interfaces VERSION 1.1.0)
+project(uav_interfaces VERSION 2.0.0)
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
@@ -11,20 +11,15 @@ find_package(builtin_interfaces REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(std_msgs REQUIRED)
 
-# 列出本包生成的全部消息和服务。
-# 后续若新增 .msg 或 .srv 文件，必须同时把文件路径加入这里并重新构建。
+# v4：彻底清空旧 D 题 / 凌霄 V1/V2 遗留消息与服务，只生成这 6 个干净的消息。
+# 新增 .msg 时必须同步加入本列表；本包已经没有任何 .srv。
 rosidl_generate_interfaces(${PROJECT_NAME}
-  "msg/Waypoint.msg"
-  "msg/WaypointList.msg"
-  "msg/FlightDirective.msg"
-  "msg/FlightCommand.msg"
   "msg/FlightStatus.msg"
+  "msg/FlightCommand.msg"
+  "msg/CarCommand.msg"
   "msg/MissionStatus.msg"
-  "msg/CarStatus.msg"
-  "msg/MissionSync.msg"
-  "msg/UavStatus.msg"
-  "msg/GcsStatus.msg"
-  "srv/SetWaypointList.srv"
+  "msg/VisionState.msg"
+  "msg/VisionCommand.msg"
   DEPENDENCIES builtin_interfaces std_msgs
 )
 

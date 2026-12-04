@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
-"""px4_node.py —— 树莓派 ↔ PX4 的 MAVLink 桥（第一阶段：只读）。
+"""px4_node.py —— 树莓派 ↔ PX4 的 MAVLink 桥。
 
-这一版**只做下行**：定时点名拉几条约定的消息，把它们整理成
-`/flight/status`（`uav_interfaces/msg/FlightStatus`）发布出去。
-**不发任何控制量**，所以可以放心在飞机通电、装桨的状态下跑。
+v4（T-003）在原有只读遥测基础上增加**自动控制通道**：
+
+* `/flight/command`（`uav_interfaces/msg/FlightCommand`）驱动预热设定点、
+  切 Offboard、解锁、AUTO_LAND、落地 disarm、停流与人工熔断复位；
+* 纯逻辑安全门控在 `flight_guard.py`，本文件只负责 ROS/串口/MAVLink 粘合；
+* **人工接管永久熔断**：进入过 Offboard 后飞控自行脱离（非本节点主动
+  LAND/STOP/DISARM）立即停发设定点并拒绝反抢，但 EV `ODOMETRY(331)` 继续；
+* `enable_uplink=false` 仍是默认安全底线：只读遥测，拒绝一切控制命令。
 
 为什么用 MAVLink 而不是 uXRCE-DDS
 --------------------------------
@@ -15,12 +20,13 @@ MAVLink 只发几条基础消息，其余按需点名，实测 **6.5 KB/s 就拿
 ------------------------------------
 DDS 路线上要另发 `OffboardControlMode` 当心跳。MAVLink 路线上**设定点流本身就是心跳**：
 `SET_POSITION_TARGET_LOCAL_NED` 以 ≥2 Hz 持续发，PX4 才认为外部控制在线；
-停发超过 `COM_OF_LOSS_T`（默认 1 s）就退出 offboard。第二阶段写上行时记住这点。
+停发超过 `COM_OF_LOSS_T`（默认 1 s）就退出 offboard。
 
 线程模型
 --------
 rclpy 的默认定时器不适合「阻塞读串口」，所以串口读写放在一个独立线程里，
-共享状态用锁保护；ROS 侧只用定时器发 `/flight/status`。
+共享状态用锁保护；ROS 侧只用定时器发 `/flight/status`。ROS 回调**只缓存
+命令意图**，真正的串口写全部在 IO 线程里做（避免两个线程交错写串口）。
 """
 
 from __future__ import annotations
@@ -36,9 +42,10 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
 from std_msgs.msg import Header
-from uav_interfaces.msg import FlightStatus
+from uav_interfaces.msg import FlightCommand, FlightStatus
 
 from . import mavlink_codec as mc
+from . import flight_guard as fg
 from . import frames
 
 
@@ -81,6 +88,7 @@ class Px4Node(Node):
         self.declare_parameter("setpoint_hz", 10.0)
         self.declare_parameter("pose_topic", "/map/current_pose")
         self.declare_parameter("cmd_vel_topic", "/pid/cmd_vel")
+        self.declare_parameter("command_topic", "/flight/command")
         self.declare_parameter("pose_timeout_ms", 300.0)
         self.declare_parameter("cmd_vel_timeout_ms", 300.0)
         # "odometry" = ODOMETRY(331)（推荐）；"vpe" = VISION_POSITION_ESTIMATE(102)
@@ -178,12 +186,25 @@ class Px4Node(Node):
         self._ev_reset_counter = 0
         self._sp_sent = 0
         self._sp_pos_z = 0
+        self._sp_prearm = 0
         self._yaw_hold_sent = 0
         self._next_vpe = 0.0
         self._next_sp = 0.0
 
+        # 安全门控 / 人工接管熔断 / 预热设定点（纯 Python，可单测）
+        self._guard = fg.FlightGuard(self._enable_uplink, self._target_alt)
+        # ROS 回调只入队命令意图；串口线程统一写，避免多线程交错写串口
+        self._pending_cmds = []
+        self._last_ack_cmd = 0
+        self._last_ack_result = 0
+
         # ---------------- ROS 接口 ----------------
         self._status_pub = self.create_publisher(FlightStatus, "/flight/status", 10)
+        # 命令话题**始终订阅**：即使 enable_uplink=false 也要明确告警并拒绝，
+        # 而不是让上层误以为命令已经生效。
+        self.create_subscription(
+            FlightCommand, str(p("command_topic").value),
+            self._on_flight_command, 10)
 
         # 阶段二会用到的订阅（现在先建好但不发上行，便于观察数据是否到位）
         qos = QoSProfile(depth=10)
@@ -203,10 +224,12 @@ class Px4Node(Node):
                 "★ 上行已启用（enable_uplink=true）：本节点会向飞控发送"
                 f"{' ' + ev_name if self._want_pose else ''}"
                 f"{' SET_POSITION_TARGET_LOCAL_NED' if self._want_sp else ''}"
-                "。地面验证请拆桨；视觉位姿会把 EKF2 位置原点重锚到它上面。")
+                "，并接受 /flight/command。地面验证请拆桨；视觉位姿会把 EKF2 "
+                "位置原点重锚到它上面。")
         else:
             self.get_logger().info(
-                "上行未启用（enable_uplink=false）：本节点只读，不发任何控制量。")
+                "上行未启用（enable_uplink=false）：本节点只读，"
+                "/flight/command 一律拒绝、不发任何控制量。")
 
         self._thread = threading.Thread(target=self._io_loop, daemon=True)
         self._thread.start()
@@ -249,6 +272,8 @@ class Px4Node(Node):
                     time.sleep(0.05)
                     with self._lock:
                         self._serial_ok = True
+                        # 掉线期间积压的命令可能已经过期，重新连上时直接丢弃
+                        self._pending_cmds.clear()
                     self.get_logger().info(f"串口已打开：{self._dev} @ {self._baud}")
                     warned = False
                     just_opened = True
@@ -272,6 +297,8 @@ class Px4Node(Node):
                     if self._use_message_interval:
                         self._configure_message_intervals(ser, enc)
                     just_opened = False
+                # 先发命令（切模式/解锁/降落），再发本拍设定点
+                self._drain_pending_commands(ser, enc)
                 for msgid, interval in poll_interval.items():
                     if now >= next_due[msgid]:
                         self._write(ser, enc.request_message(msgid))
@@ -288,6 +315,7 @@ class Px4Node(Node):
                 ser = None
                 with self._lock:
                     self._serial_ok = False
+                    self._pending_cmds.clear()
                 time.sleep(self._reconnect_s)
                 continue
 
@@ -321,6 +349,7 @@ class Px4Node(Node):
                 read_errors = 0
                 with self._lock:
                     self._serial_ok = False
+                    self._pending_cmds.clear()
                 time.sleep(0.2)
                 continue
 
@@ -359,6 +388,19 @@ class Px4Node(Node):
         with self._lock:
             self._bytes_out += len(data)
 
+    def _drain_pending_commands(self, ser, enc):
+        """把 ROS 回调排队的命令意图编码成 MAVLink 并在 IO 线程写出。"""
+        with self._lock:
+            pending, self._pending_cmds = self._pending_cmds, []
+        for item in pending:
+            kind = item[0]
+            if kind == "mode":
+                self._write(ser, enc.do_set_mode(int(item[1]), int(item[2])))
+            elif kind == "arm":
+                self._write(ser, enc.arm_disarm(bool(item[1])))
+            else:
+                self.get_logger().warn(f"未知待发命令 {item!r}，已丢弃")
+
     def _configure_message_intervals(self, ser, enc):
         """串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控自己按频率发流。
 
@@ -389,98 +431,139 @@ class Px4Node(Node):
     def _uplink_tick(self, ser, enc, now: float):
         """按频率把缓存里的 ROS 数据翻成 MAVLink 发出去。
 
-        两条铁律：
+        三条铁律：
         ① **数据过期就停发**，绝不发旧值、更不发 0 —— 让飞控自己进 failsafe
-           比喂它一个错的位姿安全得多。
+           比喂它一个错的位姿安全得多。唯一例外是 PREARM 预热期：此时
+           `/pid/cmd_vel` 还没发布，按任务单要求发零速度建立 ≥2 Hz 设定点流。
         ② 坐标换算只在这里做一次（`frames` 四法则），上游全是 ROS 的 ENU/FLU。
+        ③ **EV `ODOMETRY(331)` 与设定点流完全解耦**：人工接管熔断后只停
+           设定点，EV 继续发（板载磁力计已关闭，飞手 Position 稳姿仍依赖它）。
         """
         with self._lock:
             pose, pose_t = self._pose, self._pose_t
             sp, sp_t = self._sp, self._sp_t
+            lpn, lpn_t = self._lpn, self._lpn_t
+            streaming = self._guard.should_send_setpoint()
+            allow_prearm_zero = self._guard.allow_prearm_zero
+            target_alt = self._target_alt
 
-        if self._want_pose and self._vpe_interval > 0.0 and pose is not None:
-            if (now - pose_t) <= self._pose_timeout_s and now >= self._next_vpe:
-                px, py, pz, qw, qx, qy, qz, usec = pose
-                x, y, z = frames.map_position_to_px4((px, py, pz))
-                q_px4 = frames.map_attitude_to_px4(
-                    frames.quaternion_normalized((qw, qx, qy, qz)))
-                if self._ev_msg_type == "odometry":
-                    # ODOMETRY 带 reset_counter/quality，协方差默认 NaN：
-                    # 飞控侧 EKF2_EV_NOISE_MD=0 时会退回 EKF2_EVP_NOISE 下限。
-                    self._write(ser, enc.odometry(
-                        usec, x, y, z, q=q_px4,
-                        reset_counter=self._ev_reset_counter, quality=100))
-                    self._odom_sent += 1
+        # EV ODOMETRY(331) 发送与人工熔断/设定点流完全解耦：
+        # 即使 guard 已熔断、streaming=false，只要 EV 数据新鲜就继续保活。
+        pose_fresh = (pose is not None
+                      and (now - pose_t) <= self._pose_timeout_s)
+        ev_enabled = fg.should_send_ev_odometry(
+            enable_uplink=self._enable_uplink,
+            want_pose=self._want_pose,
+            pose_fresh=pose_fresh)
+        if ev_enabled and self._vpe_interval > 0.0 and now >= self._next_vpe:
+            px, py, pz, qw, qx, qy, qz, usec = pose
+            x, y, z = frames.map_position_to_px4((px, py, pz))
+            q_px4 = frames.map_attitude_to_px4(
+                frames.quaternion_normalized((qw, qx, qy, qz)))
+            if self._ev_msg_type == "odometry":
+                # ODOMETRY 带 reset_counter/quality，协方差默认 NaN：
+                # 飞控侧 EKF2_EV_NOISE_MD=0 时会退回 EKF2_EVP_NOISE 下限。
+                self._write(ser, enc.odometry(
+                    usec, x, y, z, q=q_px4,
+                    reset_counter=self._ev_reset_counter, quality=100))
+                self._odom_sent += 1
+            else:
+                roll, pitch, yaw = frames.quaternion_to_euler(q_px4)
+                self._write(ser, enc.vision_position_estimate(
+                    usec, x, y, z, roll, pitch, yaw))
+                self._vpe_sent += 1
+            self._next_vpe = now + self._vpe_interval
+
+        height_valid = bool(lpn is not None
+                            and (now - lpn_t) <= self._stale_s)
+        plan = fg.plan_setpoint(
+            streaming=streaming,
+            cmd_vel=sp,
+            cmd_vel_age_s=(now - sp_t) if sp is not None else None,
+            cmd_vel_timeout_s=self._cmd_vel_timeout_s,
+            zero_when_missing=allow_prearm_zero,
+            target_altitude_m=target_alt,
+            current_height_m=(float(lpn["height"]) if lpn is not None
+                              else fg.NAN),
+            height_valid=height_valid,
+            altitude_mode=self._alt_mode)
+
+        if (self._want_sp and self._sp_interval > 0.0
+                and plan is not None and now >= self._next_sp):
+            vn, ve, vd = frames.map_velocity_to_px4(
+                (plan.vx, plan.vy, plan.vz))
+            yr = frames.map_yaw_rate_to_px4(plan.yaw_rate)
+            t_ms = int(now * 1000.0) & 0xFFFFFFFF
+
+            # hold_yaw_rad 是 ENU 弧度；有限值才锁航向，NaN 时完全保持原行为。
+            hold_yaw_rad = self._hold_yaw_rad
+            hold_yaw = math.isfinite(hold_yaw_rad)
+            yaw_px4 = frames.map_yaw_to_px4(hold_yaw_rad) if hold_yaw else 0.0
+
+            if plan.use_position_z:
+                # 高度位置交给飞控定高环；XY 仍是速度。
+                # NED 里 z 向下为正 ⇒ 目标高度 1.8 m 要发 -1.8。
+                if hold_yaw:
+                    # 固定 yaw 角生效、yaw_rate 忽略：mask = 0x09E3
+                    type_mask = mc.VELOCITY_XY_POSITION_Z_YAW_MASK
+                    yaw_cmd, yaw_rate_cmd = yaw_px4, 0.0
+                    self._yaw_hold_sent += 1
                 else:
-                    roll, pitch, yaw = frames.quaternion_to_euler(q_px4)
-                    self._write(ser, enc.vision_position_estimate(
-                        usec, x, y, z, roll, pitch, yaw))
-                    self._vpe_sent += 1
-                self._next_vpe = now + self._vpe_interval
-
-        if self._want_sp and self._sp_interval > 0.0 and sp is not None:
-            if (now - sp_t) <= self._cmd_vel_timeout_s and now >= self._next_sp:
-                vx, vy, vz, yaw_rate = sp
-                vn, ve, vd = frames.map_velocity_to_px4((vx, vy, vz))
-                yr = frames.map_yaw_rate_to_px4(yaw_rate)
-                t_ms = int(now * 1000.0) & 0xFFFFFFFF
-
-                # 目标高度由参数回调写、这里只读（`ros2 param set` 立刻生效）
-                alt = self._target_alt
-                use_position_z = (self._alt_mode == "position_z") and not math.isnan(alt)
-
-                # hold_yaw_rad 是 ENU 弧度；有限值才锁航向，NaN 时完全保持原行为。
-                hold_yaw_rad = self._hold_yaw_rad
-                hold_yaw = math.isfinite(hold_yaw_rad)
-                yaw_px4 = frames.map_yaw_to_px4(hold_yaw_rad) if hold_yaw else 0.0
-
-                if use_position_z:
-                    # 高度位置交给飞控定高环；XY 仍是速度。
-                    # NED 里 z 向下为正 ⇒ 目标高度 1.8 m 要发 -1.8。
-                    if hold_yaw:
-                        # 固定 yaw 角生效、yaw_rate 忽略：mask = 0x09E3
-                        type_mask = mc.VELOCITY_XY_POSITION_Z_YAW_MASK
-                        yaw_cmd, yaw_rate_cmd = yaw_px4, 0.0
-                        self._yaw_hold_sent += 1
-                    else:
-                        # 偏航角速度由我们给，偏航角忽略：mask = 0x05E3
-                        type_mask = mc.VELOCITY_XY_POSITION_Z_MASK
-                        yaw_cmd, yaw_rate_cmd = 0.0, yr
-                    self._write(ser, enc.set_position_target_local_ned(
-                        t_ms, z=-alt, vx=vn, vy=ve, vz=0.0,
-                        yaw=yaw_cmd, yaw_rate=yaw_rate_cmd, type_mask=type_mask))
-                    self._sp_pos_z += 1
+                    # 偏航角速度由我们给，偏航角忽略：mask = 0x05E3
+                    type_mask = mc.VELOCITY_XY_POSITION_Z_MASK
+                    yaw_cmd, yaw_rate_cmd = 0.0, yr
+                self._write(ser, enc.set_position_target_local_ned(
+                    t_ms, z=-plan.altitude_m, vx=vn, vy=ve, vz=0.0,
+                    yaw=yaw_cmd, yaw_rate=yaw_rate_cmd,
+                    type_mask=type_mask))
+                self._sp_pos_z += 1
+            else:
+                if (self._alt_mode == "position_z"
+                        and not self._warned_no_altitude):
+                    self.get_logger().warning(
+                        "altitude_mode=position_z 但既没有有限目标高度、"
+                        "也没有新鲜当前高度，暂时按纯速度模式发（不会升降）")
+                    self._warned_no_altitude = True
+                # 只控速度：位置/加速度全部忽略。
+                # ★ 必须用命名好的组合常量，不要手写位或 —— 曾经手写成
+                #   1<<0|1<<2|1<<3|1<<4 = 29，真实含义是 X/Z 位置 + VX/VY 速度被忽略，
+                #   等于「不理会前后左右指令，却把 Y 位置拉到 0」。见 mavlink_codec 注释。
+                if hold_yaw:
+                    # 固定 yaw 角生效、yaw_rate 忽略：mask = 0x09C7
+                    type_mask = mc.VELOCITY_YAW_MASK
+                    yaw_cmd, yaw_rate_cmd = yaw_px4, 0.0
+                    self._yaw_hold_sent += 1
                 else:
-                    if self._alt_mode == "position_z" and not self._warned_no_altitude:
-                        self.get_logger().warning(
-                            "altitude_mode=position_z 但 target_altitude_m 还是 NaN，"
-                            "暂时按纯速度模式发（不会升降）")
-                        self._warned_no_altitude = True
-                    # 只控速度：位置/加速度全部忽略。
-                    # ★ 必须用命名好的组合常量，不要手写位或 —— 曾经手写成
-                    #   1<<0|1<<2|1<<3|1<<4 = 29，真实含义是 X/Z 位置 + VX/VY 速度被忽略，
-                    #   等于「不理会前后左右指令，却把 Y 位置拉到 0」。见 mavlink_codec 注释。
-                    if hold_yaw:
-                        # 固定 yaw 角生效、yaw_rate 忽略：mask = 0x09C7
-                        type_mask = mc.VELOCITY_YAW_MASK
-                        yaw_cmd, yaw_rate_cmd = yaw_px4, 0.0
-                        self._yaw_hold_sent += 1
-                    else:
-                        # 只控速度与偏航角速度：mask = 0x05C7
-                        type_mask = mc.VELOCITY_YAW_RATE_MASK
-                        yaw_cmd, yaw_rate_cmd = 0.0, yr
-                    self._write(ser, enc.set_position_target_local_ned(
-                        t_ms, vx=vn, vy=ve, vz=vd,
-                        yaw=yaw_cmd, yaw_rate=yaw_rate_cmd, type_mask=type_mask))
-                    self._sp_sent += 1
-                self._next_sp = now + self._sp_interval
+                    # 只控速度与偏航角速度：mask = 0x05C7
+                    type_mask = mc.VELOCITY_YAW_RATE_MASK
+                    yaw_cmd, yaw_rate_cmd = 0.0, yr
+                self._write(ser, enc.set_position_target_local_ned(
+                    t_ms, vx=vn, vy=ve, vz=vd,
+                    yaw=yaw_cmd, yaw_rate=yaw_rate_cmd,
+                    type_mask=type_mask))
+                self._sp_sent += 1
+            if plan.source == "prearm_zero":
+                self._sp_prearm += 1
+            self._next_sp = now + self._sp_interval
 
     def _dispatch(self, msgid: int, payload: bytes):
         now = time.monotonic()
         with self._lock:
             if msgid == mc.MSG_HEARTBEAT:
-                self._hb = mc.decode_heartbeat(payload)
+                hb = mc.decode_heartbeat(payload)
+                self._hb = hb
                 self._hb_t = now
+                event = self._guard.observe_flight_state(
+                    in_offboard=(hb["main_mode"] == 6),
+                    main_mode=hb["main_mode"], armed=hb["armed"])
+                if event.latched:
+                    # 熔断瞬间把还没写出的反抢命令一并丢掉
+                    self._pending_cmds.clear()
+                    self.get_logger().error(
+                        "★ 人工接管：进入过 Offboard 后飞控自行脱离"
+                        f"（main_mode={hb['main_mode']} {hb['mode_name']}），"
+                        "永久熔断：停止 SET_POSITION_TARGET_LOCAL_NED、"
+                        "拒绝 SET_OFFBOARD/ARM；EV ODOMETRY(331) 继续发送。")
             elif msgid == mc.MSG_LOCAL_POSITION_NED:
                 self._lpn = mc.decode_local_position_ned(payload)
                 self._lpn_t = now
@@ -496,9 +579,11 @@ class Px4Node(Node):
             elif msgid == mc.MSG_COMMAND_ACK:
                 ack = mc.decode_command_ack(payload)
                 self._acks += 1
-                # ★ 每次点名（REQUEST_MESSAGE=512）飞控都会回一条 ACK，
-                # 25 Hz 位置 + 10 Hz 姿态就是每秒 40+ 条，全打出来会把日志淹掉。
-                # 规则：512 的 ACCEPTED 不打；其它命令与非 ACCEPTED 一律打。
+                # 512 是例行点名，25 Hz 位置 + 10 Hz 姿态会刷屏；只记录
+                # 真正的控制命令回执，供 FlightStatus.last_ack_* 使用。
+                if fg.should_record_ack(ack["command"]):
+                    self._last_ack_cmd = ack["command"]
+                    self._last_ack_result = ack["result"]
                 routine = (ack["command"] == 512 and ack["result"] == 0)
                 if self._verbose and not routine:
                     self.get_logger().info(
@@ -535,6 +620,86 @@ class Px4Node(Node):
             self._sp = (float(t.linear.x), float(t.linear.y), float(t.linear.z),
                         float(t.angular.z))
             self._sp_t = time.monotonic()
+            # 已经有真实速度指令，不再需要 PREARM 零速度兜底
+            self._guard.note_cmd_vel()
+
+    def _on_flight_command(self, msg):
+        """`/flight/command`：只做门控与排队，不直接写串口。
+
+        ★ 所有门控在 `flight_guard` 里，且必须在同一把锁下读取最新飞控状态，
+        避免“看到旧状态放行”的竞态。
+        """
+        command = int(msg.command)
+        if not self._enable_uplink:
+            self.get_logger().warning(
+                f"收到 /flight/command {fg.COMMAND_NAMES.get(command, command)}，"
+                "但 enable_uplink=false：拒绝下发串口（安全底线）")
+            return
+
+        now = time.monotonic()
+        with self._lock:
+            hb = self._hb
+            ext = self._ext
+            communication_ok = self._communication_ok_locked(now)
+            ev_healthy = self._ev_healthy_locked(now)
+            armed = bool(hb and hb["armed"])
+            landed = bool(ext and ext["landed"])
+            airborne = bool(ext and ext["airborne"])
+            decision = self._guard.handle_command(
+                command,
+                communication_ok=communication_ok,
+                ev_healthy=ev_healthy,
+                armed=armed,
+                landed=landed,
+                airborne=airborne,
+                target_altitude_m=float(msg.target_altitude_m))
+            if decision.target_altitude_m is not None:
+                self._target_alt = decision.target_altitude_m
+            if decision.accepted:
+                if decision.action == fg.ACTION_DO_SET_MODE:
+                    self._pending_cmds.append(
+                        ("mode", decision.main_mode, decision.sub_mode))
+                elif decision.action == fg.ACTION_ARM_DISARM:
+                    self._pending_cmds.append(("arm", decision.arm))
+            latched = self._guard.manual_override_latched
+            streaming = self._guard.streaming
+
+        name = fg.COMMAND_NAMES.get(command, f"CMD_{command}")
+        seq = int(msg.seq)
+        if not decision.accepted:
+            self.get_logger().warning(
+                f"/flight/command {name} seq={seq} 被拒绝：{decision.reason}")
+            return
+        extra = f"，目标高度={decision.target_altitude_m:.2f} m" \
+            if decision.target_altitude_m is not None else ""
+        self.get_logger().info(
+            f"/flight/command {name} seq={seq} 已接受：{decision.reason}"
+            f"{extra}（streaming={streaming}, latched={latched}）")
+
+    # ------------------------------------------------------------------
+    # 状态判定（调用方必须持有 self._lock）
+    # ------------------------------------------------------------------
+
+    def _hb_fresh_locked(self, now: float) -> bool:
+        # ★ 心跳是 2 Hz 点名的，周期 500 ms，若还用 500 ms 判新鲜会长期在边界
+        #   抖动（正好差几毫秒就判死）。给它 3 个周期的宽限。
+        hb_tol = max(self._stale_s, 3.0 * self._heartbeat_interval) \
+            if self._heartbeat_interval > 0 else self._stale_s
+        hb_age = (now - self._hb_t) if self._hb_t else float("inf")
+        return hb_age < hb_tol
+
+    def _communication_ok_locked(self, now: float) -> bool:
+        lpn_age = (now - self._lpn_t) if self._lpn_t else float("inf")
+        return bool(self._serial_ok and self._hb_fresh_locked(now)
+                    and lpn_age < self._stale_s)
+
+    def _ev_healthy_locked(self, now: float) -> bool:
+        estimator_age = (now - self._est_t) if self._est_t else float("inf")
+        pose_age = (now - self._pose_t) if self._pose_t else None
+        return fg.evaluate_ev_health(
+            self._est, estimator_age, self._stale_s,
+            pose_age_s=pose_age, pose_timeout_s=self._pose_timeout_s,
+            require_pose=bool(self._enable_uplink and self._want_pose))
 
     # ------------------------------------------------------------------
     # 发布
@@ -543,61 +708,67 @@ class Px4Node(Node):
     def _publish_status(self):
         now = time.monotonic()
         with self._lock:
-            hb, hb_age = self._hb, now - self._hb_t if self._hb_t else 1e9
-            lpn, lpn_age = self._lpn, now - self._lpn_t if self._lpn_t else 1e9
+            hb = self._hb
             ext = self._ext
-            serial_ok = self._serial_ok
+            lpn = self._lpn
+            lpn_age = (now - self._lpn_t) if self._lpn_t else 1e9
+            est = self._est
+            est_age = (now - self._est_t) if self._est_t else 1e9
+            hb_fresh = self._hb_fresh_locked(now)
+            communication_ok = self._communication_ok_locked(now)
+            ev_healthy = self._ev_healthy_locked(now)
+            manual_override = self._guard.manual_override_latched
+            last_ack_cmd = self._last_ack_cmd
+            last_ack_result = self._last_ack_result
 
         msg = FlightStatus()
         msg.header = Header()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = "px4"
 
-        # ★ 心跳是 2 Hz 点名的，周期 500 ms，若还用 500 ms 判新鲜会长期在边界抖动
-        #   （正好差几毫秒就判死）。给它 3 个周期的宽限。
-        hb_tol = max(self._stale_s, 3.0 * self._heartbeat_interval) \
-            if self._heartbeat_interval > 0 else self._stale_s
-        hb_fresh = hb_age < hb_tol
-        lpn_fresh = lpn_age < self._stale_s
-        msg.communication_ok = bool(serial_ok and hb_fresh and lpn_fresh)
+        msg.communication_ok = bool(communication_ok)
+        msg.ev_healthy = bool(ev_healthy)
+        msg.manual_override_latched = bool(manual_override)
+        msg.last_ack_cmd = int(last_ack_cmd)
+        msg.last_ack_result = int(last_ack_result)
 
         if hb is not None:
-            msg.armed = hb["armed"]
-            msg.current_mode = hb["main_mode"]
+            msg.armed = bool(hb["armed"])
+            msg.in_offboard = bool(hb_fresh and hb["main_mode"] == 6)
+            msg.main_mode = int(hb["main_mode"])
+            msg.sub_mode = int(hb["sub_mode"])
+            msg.mode_name = str(hb["mode_name"])
             msg.failsafe = hb["system_status"] in (5, 6, 8)   # CRITICAL/EMERGENCY/TERMINATION
         else:
             msg.armed = False
-            msg.current_mode = 0
+            msg.in_offboard = False
+            msg.main_mode = 0
+            msg.sub_mode = 0
+            msg.mode_name = ""
             msg.failsafe = True
 
         if ext is not None:
-            msg.landed = ext["landed"]
-            msg.airborne = ext["airborne"]
+            msg.landed = bool(ext["landed"])
+            msg.airborne = bool(ext["airborne"])
         else:
             msg.landed = False
             msg.airborne = False
 
+        if est is not None and est_age < self._stale_s:
+            msg.pos_horiz_accuracy = float(est.get("pos_horiz_accuracy", 0.0))
+        else:
+            msg.pos_horiz_accuracy = 0.0
+
         if lpn is not None:
             msg.current_height = float(lpn["height"])
             msg.vertical_velocity = float(lpn["up_velocity"])
-            msg.height_valid = lpn_fresh
+            msg.height_valid = bool(lpn_age < self._stale_s)
             msg.height_age_ms = int(min(lpn_age, 60.0) * 1000.0)
         else:
+            msg.current_height = 0.0
+            msg.vertical_velocity = 0.0
             msg.height_valid = False
             msg.height_age_ms = 60000
-
-        # 本项目还没有「飞控回执」这一套，先按最保守的值填
-        msg.protocol_version = FlightStatus.PROTOCOL_V2
-        msg.action_result = FlightStatus.ACTION_NONE
-        msg.action_accepted = False
-        msg.action_completed = False
-        msg.land_accepted = False
-        msg.land_completed = False
-        msg.height_reached = False
-        msg.error_code = 0
-        msg.active_session_id = 0
-        msg.active_action_id = 0
-        msg.command_age_ms = 0
 
         self._status_pub.publish(msg)
 
@@ -666,7 +837,14 @@ class Px4Node(Node):
                 "odom_sent": self._odom_sent,
                 "sp_sent": self._sp_sent,
                 "sp_pos_z": self._sp_pos_z,
+                "sp_prearm": self._sp_prearm,
                 "yaw_hold_sent": self._yaw_hold_sent,
+                "streaming": self._guard.streaming,
+                "manual_override_latched": self._guard.manual_override_latched,
+                "active_exit": self._guard.active_exit,
+                "pending_cmds": len(self._pending_cmds),
+                "last_ack_cmd": self._last_ack_cmd,
+                "last_ack_result": self._last_ack_result,
             }
 
 

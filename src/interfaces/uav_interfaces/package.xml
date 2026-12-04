@@ -2,8 +2,8 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>uav_interfaces</name>
-  <version>1.1.0</version>
-  <description>无人机任务、飞控、小车和地面站状态的公共 ROS 2 接口。</description>
+  <version>2.0.0</version>
+  <description>v4 空地协同消防任务的公共 ROS 2 接口：飞控状态/命令、小车命令、任务状态与 K230 视觉状态/命令。</description>
 
   <maintainer email="ljz@example.com">ljz</maintainer>
   <license>Apache-2.0</license>

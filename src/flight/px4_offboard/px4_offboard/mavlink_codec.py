@@ -326,6 +326,47 @@ class MavlinkEncoder:
         """
         return self.command_long(MAV_CMD_REQUEST_MESSAGE, float(msgid))
 
+    def do_set_mode(self, main_mode: int, sub_mode: int = 0,
+                    target_system: int = 1, target_component: int = 1) -> bytes:
+        """`COMMAND_LONG` + `MAV_CMD_DO_SET_MODE(176)`：切 PX4 主/子模式。
+
+        param1 = `MAV_MODE_FLAG_CUSTOM_MODE_ENABLED` (1.0)
+        param2 = main_mode（6 = OFFBOARD，4 = AUTO）
+        param3 = sub_mode（AUTO 下 6 = AUTO_LAND）
+        param4..7 = 0
+
+        与 pymavlink 生成的帧逐字节一致（见 `test_mavlink_codec.py`）。
+        """
+        main_mode = int(main_mode)
+        sub_mode = int(sub_mode)
+        if not 0 <= main_mode <= 0xFF:
+            raise ValueError(f"main_mode 必须在 0..255，当前 {main_mode}")
+        if not 0 <= sub_mode <= 0xFF:
+            raise ValueError(f"sub_mode 必须在 0..255，当前 {sub_mode}")
+        return self.command_long(
+            MAV_CMD_DO_SET_MODE,
+            float(MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+            float(main_mode), float(sub_mode), 0.0,
+            target_system=target_system, target_component=target_component)
+
+    def arm_disarm(self, arm: bool, target_system: int = 1,
+                   target_component: int = 1) -> bytes:
+        """`COMMAND_LONG` + `MAV_CMD_COMPONENT_ARM_DISARM(400)`。
+
+        param1 = 1.0 解锁 / 0.0 上锁；param2 固定 0.0。
+
+        ★ **严禁支持 param2=21196（空中强制上锁）**。本方法只接受 bool，
+        传入 21196 之类的“魔法值”会直接抛 TypeError，避免任何调用方绕过
+        落地判定在空中把飞机关掉。
+        """
+        if not isinstance(arm, bool):
+            raise TypeError(
+                "arm_disarm 的 arm 必须是 bool；不支持 21196 空中强制上锁")
+        return self.command_long(
+            MAV_CMD_COMPONENT_ARM_DISARM,
+            1.0 if arm else 0.0, 0.0, 0.0, 0.0,
+            target_system=target_system, target_component=target_component)
+
     def set_message_interval(self, msgid: int, interval_us: int) -> bytes:
         """`MAV_CMD_SET_MESSAGE_INTERVAL(511)`：设置某条消息的发送间隔。
 
