@@ -1,0 +1,13 @@
+# WT9932P4-TINY 板载 16MB Flash（原工程 sdkconfig 里误设成 2MB）
+# 注意：sdkconfig.defaults 只在「首次生成 sdkconfig」时生效。
+# 如果工程里已经有 sdkconfig，请用 idf.py menuconfig 手动改：
+#   Serial flasher config ---> Flash size ---> 16 MB
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHMODE="dio"
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHFREQ="80m"
+
+# 小车调试期间把日志等级限制一下，避免刷屏
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
