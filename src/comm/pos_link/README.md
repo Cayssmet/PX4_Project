@@ -1,143 +1,121 @@
-# pos_link —— 树莓派 → ESP32-S3 坐标下行链路（WiFi + TCP）
+# pos_link v4 —— 树莓派 ↔ 消防车 12 字节双向链路（WiFi + TCP）
 
-树莓派用自带 WiFi 开热点当 AP，ESP32-S3 作 STA 连上来，树莓派把算好的坐标
-以 **1 Hz、12 字节定长帧**推给 ESP32。ESP32 收到就直接拿去执行。
+树莓派用自带 WiFi 开热点当 AP，小车 **ESP32-P4 主控 + ESP32-C6 WiFi 模组**作 STA
+连上来（192.168.50.1:5000）。链路使用 **12 字节定长帧**，双向复用同一套帧头、
+CRC 与帧尾，只靠第 3 字节 `TYPE` 区分消息。
 
 ```
-  坐标源（定位/任务/手敲命令）
-        │  geometry_msgs/PointStamped
-        ▼  <input_topic>  默认 /pos_link/target
-  ┌──────────────────────── 树莓派 ────────────────────────┐
-  │  pos_link_bridge: 订阅 → 打包 12 字节帧 → TCP 推送      │
-  │  热点 PiLink 192.168.50.1/24，TCP 服务端 :5000          │
-  └────────────────────────────┬───────────────────────────┘
-                               │ WiFi（ESP32 主动连上来）
-                               ▼
-                    ESP32-S3：收帧 → 校验 → 执行
+        树莓派 5（ROS 2 Jazzy）                        小车
+  /field/current_pose ─┐
+  /pos_link/target    ─┼─► pos_link_bridge ──TCP:5000──► ESP32-C6（纯透传）
+  /mission/fire_target ─┤         ▲                         │ UART
+  /mission/status     ─┘         │                         ▼
+                          /car/mission_cmd ◄──0x10──── ESP32-P4（解析/执行）
 ```
 
-**这条链路只负责搬运**：坐标怎么算、算了准不准、ESP32 收到干什么，都不在本包范围。
-换坐标源不用改代码，改 `input_topic` 就行。
+> **安全铁律**：本协议**没有**急停（E-stop）或立即降落（LAND）指令。
+> 所有紧急接管严格走遥控器硬链路，任何软件/小车侧指令都不得替代它。
+
+## v4 帧格式
+
+```text
+[0..1] AA 55 | [2] TYPE | [3] seq | [4..5] p1 (i16 LE) | [6..7] p2 (i16 LE)
+             | [8..9] CRC16-CCITT-FALSE(LE, 覆盖 [0..7]) | [10..11] 0D 0A
+```
+
+| 方向 | TYPE | 名称 | p1 | p2 | 频率 / 触发 |
+|---|---|---|---|---|---|
+| 派 → 车 | `0x01` | `UAV_POS` | `x_cm` | `y_cm` | 1 Hz |
+| 派 → 车 | `0x02` | `FIRE_POS` | `fire_x_cm` | `fire_y_cm` | 投放后 5 次 × 200 ms |
+| 派 → 车 | `0x03` | `UAV_STATE` | `state_code` (0..10) | `(flags << 8) \| mission_id` | 变化即发 + 1 Hz 保活 |
+| 车 → 派 | `0x10` | `MISSION_START` | `mission_id` (1..5) | `magic = 0x5A5A` | 按键连发 2~3 次，派侧窗口去重 |
+
+`UAV_STATE.state_code`：`0=IDLE`、`1=READY`、`2=TAKEOFF`、`3=PATROL`、
+`4=FIRE_APPROACH`、`5=FIRE_DESCEND_HOLD`、`6=FIRE_DROP`、`7=RETURN_HOME`、
+`8=LANDING`、`9=DONE`、`10=ABORTED`。`flags` 采用 `MissionStatus.msg` 的位掩码
+（EV 就绪/已解锁/发现火源/已投放/人工接管）。
+
+`MISSION_START` 的 `mission_id`：`1` 基本、`2` 发挥、`3` 调试 A、`4` 调试 B、
+`5` 调试 C。派侧按 `(seq, mission_id)` 在 `dedup_window_s`（默认 3 s）内去重，
+一次按键只发布一条 `CarCommand`。
 
 ## 快速开始
 
 ```bash
-# 1. 编（树莓派上工作区是 ~/ros2_ws）
+# 1. 编（树莓派工作区 ~/ros2_ws）
 cd ~/ros2_ws
-colcon build --packages-select pos_link --symlink-install
+colcon build --packages-select uav_interfaces pos_link --symlink-install
 source install/setup.bash
 
-# 2. 起桥接节点（会打印「已监听 0.0.0.0:5000」）
+# 2. 起桥接节点（默认加载 config/pos_link.yaml）
 ros2 launch pos_link pos_link.launch.py
 
-# 3. 没有真坐标源时，手敲一个假的（另开一个终端）
+# 3. 没有真定位/任务节点时，手敲假输入（另开终端）
+#    无人机位置：米
+ros2 topic pub -r 1 /field/current_pose geometry_msgs/msg/PoseStamped \
+  "{header: {frame_id: map}, pose: {position: {x: 1.2, y: 0.8}}}"
+#    火源位置：米（触发 5 连发）
+ros2 topic pub --once /mission/fire_target geometry_msgs/msg/PointStamped \
+  "{header: {frame_id: map}, point: {x: 3.0, y: 2.0}}"
+#    旧接口：默认厘米
 ros2 topic pub -r 1 /pos_link/target geometry_msgs/msg/PointStamped \
   "{header: {frame_id: map}, point: {x: 120.0, y: 80.0}}"
 
-# 4. 没有真板子时，用假 ESP32 看帧到没到
-python3 tools/pos_link_sim.py            # 默认连 192.168.50.1:5000
-python3 tools/pos_link_sim.py --host 127.0.0.1   # 就在本机连
+# 4. 没有真小车时，用假小车看双向帧
+python3 tools/pos_link_sim.py --host 127.0.0.1
+python3 tools/pos_link_sim.py --host 127.0.0.1 --start 1   # 模拟按键选项 1
 ```
 
-正常情况下桥接节点每 5 秒打印一行 `已下发 seq=.. x=.. y=..`，假 ESP32 每帧打一行。
+## ROS 话题对照表
 
-### 部署位置（2026-11-27 起统一）
+| 参数 | 默认话题 | 消息类型 | 单位 | 作用 |
+|---|---|---|---|---|
+| `uav_pose_topic` | `/field/current_pose` | `geometry_msgs/PoseStamped` | m | 无人机实时位置 → `0x01` |
+| `input_topic` | `/pos_link/target` | `geometry_msgs/PointStamped` | `legacy_input_unit`（默认 cm） | 旧手敲接口 → `0x01` |
+| `fire_target_topic` | `/mission/fire_target` | `geometry_msgs/PointStamped` | m | 火源坐标 → `0x02` ×5 |
+| `mission_status_topic` | `/mission/status` | `uav_interfaces/MissionStatus` | — | 任务状态 → `0x03` |
+| `car_command_topic` | `/car/mission_cmd` | `uav_interfaces/CarCommand` | — | 上行 `0x10` 发布目标 |
 
-| 项 | 位置 |
-|---|---|
-| 树莓派上的源码 | **`~/ros2_ws/src/comm/pos_link`**（与仓库同路径，逐字节一致） |
-| 构建产物 | `~/ros2_ws/{build,install}/pos_link` |
-| 早期验证用的旧工作区 | `/home/ljz/px4_ws` —— **已于 2026-11-27 删除**（迁移核对通过后清理，旧的 `bridge` 进程也一并关掉，5000 端口已释放） |
+`uav_pose_topic` 与 `input_topic` 写同一个缓存，后到者生效；正式飞行用前者，
+后者只用于地面手敲联调。
 
-> ⚠ **端口 5000 只能有一个 owner。** 旧 `px4_ws` 里起过的 bridge 常常留在后台
-> （`ps -eo pid,cmd \| grep bridge`），一占就是几小时，新起的会报
-> `端口 5000 绑定失败（是不是已经有一个 bridge 在跑？）`。换端口验证最快：
-> `ros2 run pos_link bridge --ros-args -p listen_port:=5100`，假 ESP32 用 `--port 5100`。
+## 场地校验
 
-## 坐标从哪来（接口）
+默认 `enforce_field_bounds: true`，场地 `x∈[0,480] cm`、`y∈[0,400] cm`：
 
-本节点**只订阅一个话题**，这就是它的全部输入接口：
+- 超出边界但在 `clamp_margin_cm`（默认 30 cm）内 → **夹紧**到边界后发送；
+- 超出容差 → **整帧拒绝**并打告警，保留上一次有效值；
+- `NaN`/`Inf`、未知单位 → 拒绝。
 
-| 项目 | 值 |
-|---|---|
-| 消息类型 | `geometry_msgs/PointStamped` |
-| 默认话题 | `/pos_link/target`（参数 `input_topic` 可改） |
-| 取值字段 | `point.x`、`point.y`（单位随你，协议里只是 int16） |
-| 频率 | 任意。节点自己按 `send_period_ms` 重采样，只取「最近一次」 |
-| 坐标系 | 不解释。`frame_id` 只做日志，本包不做 TF 变换 |
+## ESP32-P4 + ESP32-C6 透明兼容
 
-几种接法：
+- **C6 只是串口/WiFi 透传桥**：不解析 12B 帧，也不改变字节序或分帧；TCP 字节流
+  原样送到 P4，所以本包的帧格式对 C6 完全透明。
+- **P4 是唯一解析方**：按同一套 `AA 55 / TYPE / seq / p1 / p2 / CRC / 0D 0A`
+  解析；`0x01` 兼容旧固件，`0x02`/`0x03` 为 v4 新增。
+- 树莓派始终是 TCP 服务端（固定 `192.168.50.1:5000`），小车主动连接；
+  任一端重启后小车自动重连，树莓派按连接维护独立的读线程与 `send_lock`。
+- 上行只接受 `0x10`，其他类型/非法魔数/越界任务号在解析层直接丢弃。
 
-- **定位节点直接发**：把它的输出 remap 到 `/pos_link/target`。
-- **任务层算完再发**：`competition_g` 决策后发目标点，本包负责送下去。
-- **临时手测**：`ros2 topic pub`（见上）。
-- **换成非话题来源**（比如服务调用、读文件）：改 `bridge_node.py` 的
-  `_on_target()` 即可，它是唯一的入口，改完不用动别的地方。
-
-坐标源断了：默认 `hold_last_on_stale: true`——继续发最后一次值（对执行机构来说
-「知道位置但不动」比「突然没指令」安全），同时打告警。想改成「断了就停发」，
-把该参数设成 `false`。
-
-## 校验（预留接口，现在一律放行）
-
-`bridge_node.py` 里有一个 `_validate_target(msg, x, y)`：返回 `None` = 接受，
-返回字符串 = 拒绝并把该字符串当日志原因打出来。**当前实现是空函数，什么都放行。**
-
-要加校验就只改这一个函数，不用碰 `_on_target` 的其它逻辑。计划中按需再开的：
-
-| 检查 | 什么时候加 |
-|---|---|
-| `msg.header.frame_id == "map"` | 上游可能用米或用别的坐标系，写错会被静默当 cm 发出去 |
-| 场地范围 `x∈[0,480] y∈[0,400]` | 赛题 48dm×40dm。**暂时不加**（先确认上游一定喂场地坐标） |
-| 单帧跳变 / 僵值 | 联调时按实际现象定阈值 |
-
-## 参数
+## 参数（`config/pos_link.yaml`）
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `listen_port` | `5000` | 监听端口，必须和固件 `HOST_PORT` 一致 |
-| `input_topic` | `/pos_link/target` | 坐标来源话题 |
-| `send_period_ms` | `1000` | 下发周期（毫秒），最小 50 |
-| `hold_last_on_stale` | `true` | 坐标过期还发不发 |
+| `listen_port` | `5000` | TCP 监听端口，须与 C6 透传侧一致 |
+| `send_period_ms` | `1000` | `0x01`/`0x03` 周期，最小 50 ms |
+| `hold_last_on_stale` | `true` | 坐标过期后继续发最后值 |
 | `stale_warn_s` | `5.0` | 多久没新坐标算过期 |
+| `legacy_input_unit` | `"cm"` | 旧接口单位，`m` 或 `cm` |
+| `enforce_field_bounds` | `true` | 是否启用场地边界校验 |
+| `field_x_min_cm` / `field_x_max_cm` | `0` / `480` | 场地 X 范围 |
+| `field_y_min_cm` / `field_y_max_cm` | `0` / `400` | 场地 Y 范围 |
+| `clamp_margin_cm` | `30` | 边界外夹紧容差 |
+| `dedup_window_s` | `3.0` | 上行 `(seq, mission_id)` 去重窗口 |
+| `fire_burst_count` | `5` | `0x02` 连发次数 |
+| `fire_burst_interval_ms` | `200` | `0x02` 连发间隔 |
+| `send_idle_state_heartbeat` | `true` | 未收到状态也发 `(0,0,0)` 1 Hz 保活 |
 
-`config/pos_link.yaml` 里的顶层键必须是 **`pos_link_bridge`** —— 那是代码里
-定死的节点名，写错了参数会静默不生效。
-
-## 怎么确认在正常工作
-
-| 看什么 | 正常应该看到 |
-|---|---|
-| 节点启动日志 | `已监听 0.0.0.0:5000（等 ESP32 连上来）…` |
-| ESP32 连上 | `ESP32 已接入 192.168.50.240:xxxxx（当前 1 个连接）` |
-| 有坐标、在发 | `已下发 seq=12 x=120 y=80（1 个连接）` |
-| 每 10 秒统计 | `统计：已发 130 帧，在线连接 1 个，累计断开 0 次` |
-| 变量核对 | `ros2 param get /pos_link_bridge input_topic` |
-
-## 这是唯一一条「树莓派 → 小车」链路
-
-**以后小车通信都在这个包上改**，不再另开第二个协议包（早前设计过一套 9000 端口、
-变长帧的 `car_link`，已删除，它的字段想法见下方「怎么扩展」）。
-
-| | 现在的样子 |
-|---|---|
-| 端口 | 5000（`listen_port` 可改，必须与固件 `HOST_PORT` 一致） |
-| 帧 | 12 字节定长：`AA 55 \| 01 \| seq \| x \| y \| crc16 \| 0D 0A` |
-| 方向 | 树莓派 → ESP32（单向下发） |
-| 频率 | 1 Hz（`send_period_ms=1000`） |
-
-### 怎么扩展（要加字段 / 要双向时）
-
-1. **加字段**：改动必须同时落在这三处，且帧长常量一起改 ——
-   `pos_link/frame.py` 的 `FRAME_LEN`、固件 `main.c` 的 `read_frame()`、协议文档
-   `docs/protocols/D_UAV_ESP32_POS_LINK_v1.0.md`。
-2. **加消息类型**：帧头 `AA 55` 与 `0x0D 0A` 帧尾保持不变，用第 3 字节（现在是
-   `TYPE_POS=0x01`）区分，例如 `0x02` 火源坐标、`0x03` 航程。变长消息再把
-   `LEN` 塞进 seq 后面 —— 但**不要**换帧头，换了就得两套解析器。
-3. **要双向**：ESP32 → 树莓派方向用同一套帧（`TYPE` 取 `0x81+`），在
-   `bridge_node.py` 的 `_accept_loop()` 里读回包即可。
-4. **改完必须同步测试参考帧**：`test/test_frame.py` 里那两条十六进制期望值、
-   协议文档、固件 `build_frame()` 是同一份值，三处必须一起改。
+YAML 顶层键必须是 **`pos_link_bridge`**（代码里定死的节点名），写错会静默用默认值。
 
 ## 测试
 
@@ -146,5 +124,11 @@ cd src/comm/pos_link
 python3 -m pytest test -q      # 不需要 ROS、不需要硬件
 ```
 
-测试里有两条**参考帧**的期望字节，和协议文档、固件 `build_frame()` 是同一份值。
-改了协议这三处必须一起改，否则测试会红——这是故意的。
+`test_frame.py` 覆盖 CRC/参考帧/四类帧/非法魔数/流式误同步修复；
+`test_bridge_logic.py` 覆盖单位换算、边界夹紧、上行去重、火源连发与本地 TCP
+回环双向收发。`tools/pos_link_sim.py` 是独立的第二份实现，能单独运行。
+
+> 端口 5000 只能有一个 owner。旧进程残留会报
+> `端口 5000 绑定失败（是不是已经有一个 bridge 在跑？）`；
+> 换端口验证：`ros2 run pos_link bridge --ros-args -p listen_port:=5100`，
+> 假小车用 `--port 5100`。

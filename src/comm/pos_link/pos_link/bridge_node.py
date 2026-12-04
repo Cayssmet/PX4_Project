@@ -1,69 +1,155 @@
-"""pos_link 桥接节点 —— 把 ROS 2 里的坐标推给 ESP32-S3。
+"""pos_link 桥接节点 v4 —— 树莓派 ↔ 消防车（ESP32-P4 + ESP32-C6）双向链路。
 
-数据方向是 **树莓派 → ESP32**：
+数据方向：
 
-    坐标源 ──(ROS 2 话题)──► 本节点 ──(TCP, 12 字节帧, 1 Hz)──► ESP32-S3
+    下行（派 → 车，1 Hz + 事件触发）
+      /field/current_pose  (PoseStamped, m)   → 0x01 UAV_POS
+      /pos_link/target     (PointStamped, cm) → 0x01 UAV_POS（旧手敲接口）
+      /mission/fire_target (PointStamped, m)  → 0x02 FIRE_POS ×5（200 ms）
+      /mission/status      (MissionStatus)    → 0x03 UAV_STATE（变化即发 + 1 Hz）
 
-**坐标从哪来**：本节点只订阅一个 `geometry_msgs/PointStamped`，话题名由参数
-`input_topic` 决定（默认 `/pos_link/target`）。谁算出坐标谁就发这个话题——
-定位节点、任务节点、甚至手敲 `ros2 topic pub` 都行，本节点不关心算法。
-换坐标源时不用改一行代码，改参数即可（见 launch 文件）。
+    上行（车 → 派）
+      TCP 收到的 0x10 MISSION_START → /car/mission_cmd (CarCommand)
 
-**为什么树莓派当服务端**：ESP32 的 IP 是 DHCP 分的，树莓派事先不知道；
-树莓派在热点里的地址是固定的 192.168.50.1。所以 ESP32 主动连上来，
-树莓派记住这条连接，之后往里推帧。ESP32 重启会自己重连，树莓派掉线
-ESP32 也会重连——两边都不需要配对方的地址簿。
+**绝对安全边界**：本链路不定义、不解析、不转发任何急停（E-stop）或立即
+降落（LAND）指令。所有紧急接管严格走遥控器硬链路。
+
+**为什么树莓派当服务端**：小车的 IP 是 DHCP 分的，树莓派在热点里的地址
+固定是 192.168.50.1。所以小车主动连上来，树莓派记住这条连接，之后双向收发。
+ESP32-C6 只做 WiFi 透传，字节流对 P4 完全透明，本节点无需感知桥接细节。
 """
 
 from __future__ import annotations
 
-import math
 import socket
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import rclpy
-from geometry_msgs.msg import PointStamped
+from geometry_msgs.msg import PointStamped, PoseStamped
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from uav_interfaces.msg import CarCommand, MissionStatus
 
-from pos_link.frame import build_frame
+from pos_link.frame import (
+    TYPE_MISSION_START,
+    RawFrameReader,
+    build_fire_pos_frame,
+    build_uav_pos_frame,
+    build_uav_state_frame,
+)
+from pos_link.protocol_logic import (
+    CarCommandFilter,
+    FieldBoundsConfig,
+    FireBurstTracker,
+    convert_and_validate_xy,
+)
 
-ACCEPT_POLL_S = 0.5  # accept() 的超时，用来定期检查退出标志
-SEND_TIMEOUT_S = 1.0  # 单个客户端的发送超时：ESP32 卡死时不能把定时器拖住
-INT16_MIN, INT16_MAX = -32768, 32767
+ACCEPT_POLL_S = 0.5  # accept() 超时，用来定期检查退出标志
+SOCK_TIMEOUT_S = 0.5  # 每连接收发超时：既保证 recv 能看退出标志，也防卡死
+FIRE_POLL_S = 0.05  # 火源连发轮询周期（50 ms）
+STATS_PERIOD_S = 10.0
+
+
+@dataclass
+class _PeerConn:
+    """一条已接入的小车 TCP 连接。"""
+
+    sock: socket.socket
+    addr: Tuple[str, int]
+    send_lock: threading.Lock = field(default_factory=threading.Lock)
+    alive: bool = True
 
 
 class PosLinkBridge(Node):
-    """订阅坐标话题，按固定周期把最新坐标打包成 12 字节帧推给已连接的 ESP32。"""
+    """双向桥接：下行推送坐标/火源/状态，上行接收任务启动命令。"""
 
     def __init__(self) -> None:
         super().__init__("pos_link_bridge")
 
+        # ---- 链路 / 周期 ----
         self.declare_parameter("listen_port", 5000)
-        self.declare_parameter("input_topic", "/pos_link/target")
         self.declare_parameter("send_period_ms", 1000)
         self.declare_parameter("hold_last_on_stale", True)
         self.declare_parameter("stale_warn_s", 5.0)
 
+        # ---- 话题 ----
+        self.declare_parameter("uav_pose_topic", "/field/current_pose")
+        self.declare_parameter("input_topic", "/pos_link/target")
+        self.declare_parameter("legacy_input_unit", "cm")
+        self.declare_parameter("fire_target_topic", "/mission/fire_target")
+        self.declare_parameter("mission_status_topic", "/mission/status")
+        self.declare_parameter("car_command_topic", "/car/mission_cmd")
+
+        # ---- 场地边界 ----
+        self.declare_parameter("enforce_field_bounds", True)
+        self.declare_parameter("field_x_min_cm", 0.0)
+        self.declare_parameter("field_x_max_cm", 480.0)
+        self.declare_parameter("field_y_min_cm", 0.0)
+        self.declare_parameter("field_y_max_cm", 400.0)
+        self.declare_parameter("clamp_margin_cm", 30.0)
+
+        # ---- 业务节流 ----
+        self.declare_parameter("dedup_window_s", 3.0)
+        self.declare_parameter("fire_burst_count", 5)
+        self.declare_parameter("fire_burst_interval_ms", 200)
+        self.declare_parameter("send_idle_state_heartbeat", True)
+
         self._port = int(self.get_parameter("listen_port").value)
-        self._input_topic = str(self.get_parameter("input_topic").value)
         period_ms = max(50, int(self.get_parameter("send_period_ms").value))
         self._hold_last = bool(self.get_parameter("hold_last_on_stale").value)
         self._stale_warn_s = float(self.get_parameter("stale_warn_s").value)
 
+        self._uav_pose_topic = str(self.get_parameter("uav_pose_topic").value)
+        self._input_topic = str(self.get_parameter("input_topic").value)
+        self._legacy_input_unit = str(self.get_parameter("legacy_input_unit").value)
+        self._fire_target_topic = str(self.get_parameter("fire_target_topic").value)
+        self._mission_status_topic = str(
+            self.get_parameter("mission_status_topic").value
+        )
+        self._car_command_topic = str(self.get_parameter("car_command_topic").value)
+
+        self._bounds = FieldBoundsConfig(
+            x_min_cm=float(self.get_parameter("field_x_min_cm").value),
+            x_max_cm=float(self.get_parameter("field_x_max_cm").value),
+            y_min_cm=float(self.get_parameter("field_y_min_cm").value),
+            y_max_cm=float(self.get_parameter("field_y_max_cm").value),
+            clamp_margin_cm=float(self.get_parameter("clamp_margin_cm").value),
+            enforce=bool(self.get_parameter("enforce_field_bounds").value),
+        )
+        self._car_cmd_filter = CarCommandFilter(
+            dedup_window_s=float(self.get_parameter("dedup_window_s").value)
+        )
+        self._fire_tracker = FireBurstTracker(
+            burst_count=max(0, int(self.get_parameter("fire_burst_count").value)),
+            interval_s=max(
+                0.0,
+                float(self.get_parameter("fire_burst_interval_ms").value) / 1000.0,
+            ),
+        )
+        self._send_idle_state_heartbeat = bool(
+            self.get_parameter("send_idle_state_heartbeat").value
+        )
+
         self._lock = threading.Lock()
         # 别叫 _clients：rclpy 的 Node 内部也用 _clients 存 graph 实体，
         # 覆盖它会让 executor 在 spin 时把 socket 当成 client 去取 .handle 而崩溃。
-        self._peers: List[socket.socket] = []
-        self._target: Optional[Tuple[int, int]] = None
-        self._target_time = 0.0
+        self._peers: List[_PeerConn] = []
+        self._uav_pos_cm: Optional[Tuple[int, int]] = None
+        self._uav_pos_time = 0.0
+        self._mission_state: Tuple[int, int, int] = (0, 0, 0)
+        self._has_mission_status = False
 
         self._seq = 0
         self._frames_sent = 0
         self._peers_dropped = 0
         self._running = True
+
+        self._car_cmd_pub = self.create_publisher(
+            CarCommand, self._car_command_topic, 10
+        )
 
         self._server = self._open_server()
         self._accept_thread = threading.Thread(
@@ -71,13 +157,29 @@ class PosLinkBridge(Node):
         )
         self._accept_thread.start()
 
-        self.create_subscription(PointStamped, self._input_topic, self._on_target, 10)
+        self.create_subscription(
+            PoseStamped, self._uav_pose_topic, self._on_uav_pose, 10
+        )
+        self.create_subscription(
+            PointStamped, self._input_topic, self._on_legacy_target, 10
+        )
+        self.create_subscription(
+            PointStamped, self._fire_target_topic, self._on_fire_target, 10
+        )
+        self.create_subscription(
+            MissionStatus, self._mission_status_topic, self._on_mission_status, 10
+        )
+
         self.create_timer(period_ms / 1000.0, self._tick)
-        self.create_timer(10.0, self._report)
+        self.create_timer(FIRE_POLL_S, self._fire_tick)
+        self.create_timer(STATS_PERIOD_S, self._report)
 
         self.get_logger().info(
-            f"已监听 0.0.0.0:{self._port}（等 ESP32 连上来）；"
-            f"坐标取自 {self._input_topic}；下发周期 {period_ms} ms"
+            f"pos_link v4 已监听 0.0.0.0:{self._port}（等小车 ESP32-P4/C6 连上来）；"
+            f"UAV_POS ← {self._uav_pose_topic} / {self._input_topic}"
+            f"({self._legacy_input_unit})；FIRE_POS ← {self._fire_target_topic}；"
+            f"UAV_STATE ← {self._mission_status_topic}；"
+            f"MISSION_START → {self._car_command_topic}；周期 {period_ms} ms"
         )
 
     # ---------------- TCP 服务端 ----------------
@@ -97,7 +199,7 @@ class PosLinkBridge(Node):
         return srv
 
     def _accept_loop(self) -> None:
-        """后台线程：专门收 ESP32 的连接，收完交给 _tick 往里推帧。"""
+        """后台线程：接受小车连接，并为每条连接起一个守护读线程。"""
         while self._running:
             try:
                 conn, addr = self._server.accept()
@@ -106,128 +208,290 @@ class PosLinkBridge(Node):
             except OSError:
                 break  # 服务端 socket 被关掉了，正常退出
 
-            conn.settimeout(SEND_TIMEOUT_S)
             try:
-                # 1 Hz 的小包，攒包只会让对端多等几十毫秒
+                # 12B 小包，攒包只会让对端多等几十毫秒
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except OSError:
                 pass
+            conn.settimeout(SOCK_TIMEOUT_S)
 
+            peer = _PeerConn(sock=conn, addr=(addr[0], int(addr[1])))
             with self._lock:
-                self._peers.append(conn)
+                self._peers.append(peer)
                 count = len(self._peers)
-            self.get_logger().info(f"ESP32 已接入 {addr[0]}:{addr[1]}（当前 {count} 个连接）")
 
-    def _drop_client(self, conn: socket.socket, why: str) -> None:
+            self.get_logger().info(
+                f"小车已接入 {peer.addr[0]}:{peer.addr[1]}（当前 {count} 个连接）"
+            )
+            threading.Thread(
+                target=self._peer_recv_loop,
+                args=(peer,),
+                name=f"pos_link_recv_{peer.addr[0]}_{peer.addr[1]}",
+                daemon=True,
+            ).start()
+
+    def _drop_peer(self, peer: _PeerConn, why: str) -> None:
+        """幂等移除并关闭连接；重复调用不会重复计数/重复告警。"""
         with self._lock:
-            if conn in self._peers:
-                self._peers.remove(conn)
-                left = len(self._peers)
-            else:
-                left = len(self._peers)
+            registered = peer in self._peers
+            if registered:
+                self._peers.remove(peer)
+            peer.alive = False
+            left = len(self._peers)
+            if registered:
+                self._peers_dropped += 1
+
         try:
-            conn.close()
+            peer.sock.close()
         except OSError:
             pass
-        self._peers_dropped += 1
-        self.get_logger().warning(f"断开一个 ESP32 连接（剩余 {left} 个）：{why}")
 
-    # ---------------- 坐标来源 ----------------
-
-    def _validate_target(self, msg: PointStamped, x: float, y: float) -> "Optional[str]":
-        """坐标合法性检查 —— **预留接口，现在一律放行**。
-
-        联调时要加的检查都写在这里：返回 `None` 表示接受，返回字符串表示拒绝
-        并把它当日志原因打出来。这样加校验不用碰 `_on_target` 的其它逻辑。
-
-        计划中按需再开的检查：
-          * `msg.header.frame_id` 必须是 `map`（现在上游用米还是 cm、在哪个坐标系，
-            全靠双方自觉，写错了会被静默当成 cm 发出去）
-          * 场地范围 x∈[0,480] y∈[0,400]（cm）—— 赛题 48dm×40dm；**按需要再开**，
-            开之前先确认上游一定会喂场地坐标
-          * 单帧跳变（例如 >50cm/帧）或长时间不动的「僵值」检测
-        """
-        return None
-
-    def _on_target(self, msg: PointStamped) -> None:
-        """坐标源的回调。想接别的来源，改这里就行——比如从服务调用拿值。"""
-        x, y = msg.point.x, msg.point.y
-        if not (math.isfinite(x) and math.isfinite(y)):
-            self.get_logger().warning("丢弃非法坐标（NaN/Inf）")
-            return
-
-        reject_reason = self._validate_target(msg, x, y)
-        if reject_reason is not None:
+        if registered:
             self.get_logger().warning(
-                f"丢弃坐标 ({x:.1f}, {y:.1f})：{reject_reason}", throttle_duration_sec=5.0
+                f"断开一个小车连接（剩余 {left} 个）：{why}"
+            )
+
+    # ---------------- 上行：车 → 派 ----------------
+
+    def _peer_recv_loop(self, peer: _PeerConn) -> None:
+        """每条连接一个守护读线程：只解析 0x10 MISSION_START。"""
+        reader = RawFrameReader(allowed_types=frozenset({TYPE_MISSION_START}))
+
+        while self._running and peer.alive:
+            try:
+                data = peer.sock.recv(256)
+            except socket.timeout:
+                # 正常空闲：链路还在，继续等（不要退出线程）
+                continue
+            except OSError as exc:
+                self._drop_peer(peer, f"接收出错：{exc}")
+                return
+
+            if not data:
+                self._drop_peer(peer, "对端关闭连接")
+                return
+
+            for raw in reader.feed(data):
+                mission_id = self._car_cmd_filter.accept(raw)
+                if mission_id is None:
+                    # 非法类型/魔数/任务号或窗口内重复：静默丢弃
+                    continue
+
+                msg = CarCommand()
+                msg.header.stamp = self.get_clock().now().to_msg()
+                msg.mission_id = mission_id
+                msg.seq = raw.seq
+                self._car_cmd_pub.publish(msg)
+                self.get_logger().info(
+                    f"收到 MISSION_START：mission_id={mission_id} seq={raw.seq} "
+                    f"→ {self._car_command_topic}"
+                )
+
+    # ---------------- 下行：派 → 车 ----------------
+
+    def _next_seq(self) -> int:
+        """所有下行帧共用同一个 0..255 自增序号（受 _lock 保护）。"""
+        with self._lock:
+            seq = self._seq
+            self._seq = (self._seq + 1) & 0xFF
+            return seq
+
+    def _send_frame(self, frame: bytes, label: str) -> int:
+        """向所有在线连接发送同一帧；每条连接发送时必须持有其 send_lock。"""
+        with self._lock:
+            peers = [p for p in self._peers if p.alive]
+
+        if not peers:
+            return 0
+
+        broken: List[Tuple[_PeerConn, OSError]] = []
+        sent = 0
+        for peer in peers:
+            try:
+                # 同一连接的 sendall 必须串行，否则多线程可能把帧切碎交错
+                with peer.send_lock:
+                    if not peer.alive:
+                        continue
+                    peer.sock.sendall(frame)
+                    sent += 1
+            except OSError as exc:
+                broken.append((peer, exc))
+
+        if sent > 0:
+            with self._lock:
+                self._frames_sent += sent
+        for peer, exc in broken:
+            self._drop_peer(peer, f"{label} 发送失败：{exc}")
+        return sent
+
+    def _send_uav_pos(self, x_cm: int, y_cm: int) -> int:
+        frame = build_uav_pos_frame(x_cm, y_cm, self._next_seq())
+        ok = self._send_frame(frame, "UAV_POS")
+        if ok > 0:
+            self.get_logger().info(
+                f"已下发 UAV_POS seq={frame[3]} x={x_cm} y={y_cm}（{ok} 个连接）",
+                throttle_duration_sec=5.0,
+            )
+        return ok
+
+    def _send_fire_pos(self, x_cm: int, y_cm: int) -> int:
+        frame = build_fire_pos_frame(x_cm, y_cm, self._next_seq())
+        ok = self._send_frame(frame, "FIRE_POS")
+        if ok > 0:
+            self.get_logger().info(
+                f"已下发 FIRE_POS seq={frame[3]} x={x_cm} y={y_cm}（{ok} 个连接）",
+                throttle_duration_sec=1.0,
+            )
+        return ok
+
+    def _send_uav_state(self, state: int, mission_id: int, flags: int) -> int:
+        frame = build_uav_state_frame(
+            state & 0xFF, mission_id & 0xFF, flags & 0xFF, self._next_seq()
+        )
+        ok = self._send_frame(frame, "UAV_STATE")
+        if ok > 0:
+            self.get_logger().info(
+                f"已下发 UAV_STATE seq={frame[3]} state={state & 0xFF} "
+                f"mission={mission_id & 0xFF} flags=0x{flags & 0xFF:02X}"
+                f"（{ok} 个连接）",
+                throttle_duration_sec=5.0,
+            )
+        return ok
+
+    # ---------------- 话题回调 ----------------
+
+    def _update_uav_pos(
+        self, x: float, y: float, unit: str, source: str
+    ) -> None:
+        """换算 + 校验上游坐标，成功则更新 UAV_POS 缓存。"""
+        converted, reason, clamped = convert_and_validate_xy(
+            x, y, unit, self._bounds
+        )
+        if converted is None:
+            self.get_logger().warning(
+                f"丢弃 {source} 坐标 ({x:.3f}, {y:.3f}) {unit}：{reason}",
+                throttle_duration_sec=5.0,
             )
             return
-
-        ix = max(INT16_MIN, min(INT16_MAX, int(round(x))))
-        iy = max(INT16_MIN, min(INT16_MAX, int(round(y))))
-        if (ix, iy) != (int(round(x)), int(round(y))):
-            self.get_logger().warning(
-                f"坐标 ({x:.1f}, {y:.1f}) 超出 int16，已夹到 ({ix}, {iy})",
+        if clamped:
+            self.get_logger().info(
+                f"{source} 坐标 ({x:.3f}, {y:.3f}) {unit} 已夹紧到 "
+                f"{converted} cm",
                 throttle_duration_sec=10.0,
             )
 
         with self._lock:
-            self._target = (ix, iy)
-            self._target_time = time.monotonic()
+            self._uav_pos_cm = converted
+            self._uav_pos_time = time.monotonic()
 
-    # ---------------- 定时下发 ----------------
+    def _on_uav_pose(self, msg: PoseStamped) -> None:
+        """定位节点输出：场地坐标，单位米。"""
+        self._update_uav_pos(
+            msg.pose.position.x, msg.pose.position.y, "m", "uav_pose"
+        )
+
+    def _on_legacy_target(self, msg: PointStamped) -> None:
+        """兼容旧的手敲测试话题；单位由 legacy_input_unit 决定，默认 cm。"""
+        self._update_uav_pos(
+            msg.point.x, msg.point.y, self._legacy_input_unit, "legacy_target"
+        )
+
+    def _on_fire_target(self, msg: PointStamped) -> None:
+        """火源坐标（米）→ 触发 5 帧 × 200 ms 连发。"""
+        converted, reason, clamped = convert_and_validate_xy(
+            msg.point.x, msg.point.y, "m", self._bounds
+        )
+        if converted is None:
+            self.get_logger().warning(
+                f"丢弃火源坐标 ({msg.point.x:.3f}, {msg.point.y:.3f}) m：{reason}",
+                throttle_duration_sec=5.0,
+            )
+            return
+        if clamped:
+            self.get_logger().info(
+                f"火源坐标 ({msg.point.x:.3f}, {msg.point.y:.3f}) m 已夹紧到 "
+                f"{converted} cm",
+                throttle_duration_sec=10.0,
+            )
+
+        x_cm, y_cm = converted
+        self._fire_tracker.trigger(x_cm, y_cm)
+        # 立即发第 1 帧，不等 50 ms 定时器；其余 4 帧由 _fire_tick 补发
+        first = self._fire_tracker.poll_due()
+        if first is not None:
+            self._send_fire_pos(*first)
+
+    def _on_mission_status(self, msg: MissionStatus) -> None:
+        """任务状态三元组变化 → 立即回一帧 UAV_STATE（兼作启动 ACK）。"""
+        triple = (
+            int(msg.state) & 0xFF,
+            int(msg.active_mission_id) & 0xFF,
+            int(msg.flags) & 0xFF,
+        )
+        with self._lock:
+            changed = (not self._has_mission_status) or triple != self._mission_state
+            self._mission_state = triple
+            self._has_mission_status = True
+
+        if changed:
+            self._send_uav_state(*triple)
+
+    # ---------------- 周期任务 ----------------
 
     def _tick(self) -> None:
         with self._lock:
-            clients = list(self._peers)
-            target = self._target
-            age = time.monotonic() - self._target_time
+            peer_count = len(self._peers)
+            target = self._uav_pos_cm
+            age = time.monotonic() - self._uav_pos_time
+            state, mission_id, flags = self._mission_state
+            has_status = self._has_mission_status
 
-        if not clients:
-            self.get_logger().info("还没有 ESP32 连上来，等待中……", throttle_duration_sec=10.0)
+        if peer_count == 0:
+            self.get_logger().info(
+                "还没有小车连上来，等待中……", throttle_duration_sec=10.0
+            )
             return
+
         if target is None:
             self.get_logger().info(
-                f"{self._input_topic} 上还没有坐标，暂不发送", throttle_duration_sec=10.0
+                f"{self._uav_pose_topic} / {self._input_topic} 上还没有坐标，"
+                "暂不发送 UAV_POS",
+                throttle_duration_sec=10.0,
             )
-            return
-        if age > self._stale_warn_s:
-            if not self._hold_last:
-                self.get_logger().warning(
-                    f"坐标已 {age:.1f}s 未更新，暂停发送", throttle_duration_sec=5.0
-                )
-                return
-            # 保持最后值：对执行机构来说「知道位置但不动」比「突然没有指令」安全
+        elif age > self._stale_warn_s and not self._hold_last:
             self.get_logger().warning(
-                f"坐标已 {age:.1f}s 未更新，继续下发最后一次值", throttle_duration_sec=10.0
-            )
-
-        x, y = target
-        frame = build_frame(x, y, self._seq)
-        self._seq = (self._seq + 1) & 0xFF
-
-        broken = []
-        for conn in clients:
-            try:
-                conn.sendall(frame)
-            except OSError as exc:
-                broken.append((conn, exc))
-
-        ok = len(clients) - len(broken)
-        if ok > 0:
-            self._frames_sent += ok
-            self.get_logger().info(
-                f"已下发 seq={frame[3]} x={x} y={y}（{ok} 个连接）",
+                f"坐标已 {age:.1f}s 未更新，暂停发送 UAV_POS",
                 throttle_duration_sec=5.0,
             )
-        for conn, exc in broken:
-            self._drop_client(conn, str(exc))
+        else:
+            if age > self._stale_warn_s:
+                # 保持最后值：对执行机构来说「知道位置但不动」比「突然没指令」安全
+                self.get_logger().warning(
+                    f"坐标已 {age:.1f}s 未更新，继续下发最后一次值",
+                    throttle_duration_sec=10.0,
+                )
+            self._send_uav_pos(*target)
+
+        # 1 Hz 状态保活：参数为 true 时即使还没收到 /mission/status，
+        # 也以 (0,0,0) 发送，让小车知道树莓派还活着。
+        if self._send_idle_state_heartbeat or has_status:
+            self._send_uav_state(state, mission_id, flags)
+
+    def _fire_tick(self) -> None:
+        due = self._fire_tracker.poll_due()
+        if due is not None:
+            self._send_fire_pos(*due)
 
     def _report(self) -> None:
         with self._lock:
-            n = len(self._peers)
+            peers = len(self._peers)
+            sent = self._frames_sent
+            dropped = self._peers_dropped
+            seq = self._seq
         self.get_logger().info(
-            f"统计：已发 {self._frames_sent} 帧，在线连接 {n} 个，累计断开 {self._peers_dropped} 次"
+            f"统计：已发 {sent} 帧，在线连接 {peers} 个，"
+            f"累计断开 {dropped} 次，下一个 seq={seq}"
         )
 
     # ---------------- 收尾 ----------------
@@ -240,14 +504,19 @@ class PosLinkBridge(Node):
                 server.close()
             except OSError:
                 pass
+
         with self._lock:
-            clients = list(self._peers)
+            peers = list(self._peers)
             self._peers.clear()
-        for conn in clients:
+            for peer in peers:
+                peer.alive = False
+
+        for peer in peers:
             try:
-                conn.close()
+                peer.sock.close()
             except OSError:
                 pass
+
         super().destroy_node()
 
 

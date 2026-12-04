@@ -2,15 +2,15 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>pos_link</name>
-  <version>1.2.0</version>
+  <version>2.0.0</version>
   <description>
-    ESP32-S3 坐标下行链路（WiFi + TCP）：树莓派开热点当 AP 并监听 5000 端口，
-    ESP32-S3 作 STA 连上来，树莓派以 1 Hz 下发 12 字节定长坐标帧
-    （帧头 + 类型 + 序号 + x/y + CRC16 + 帧尾）。
-    本包订阅 input_topic（geometry_msgs/PointStamped）拿坐标，打包后推给 ESP32；
-    坐标源由上层决定，本包只负责传输。
-    这是全系统唯一一条「树莓派 → 消防车」链路：以后要给小车加字段，直接在本包
-    的帧格式上加（同步改 frame.py / 固件 main.c / 协议文档三处），不再另开第二个包。
+    pos_link v4：树莓派 ↔ 消防车 12 字节定长双向 TCP 协议（WiFi）。
+    下行 0x01 UAV_POS、0x02 FIRE_POS（5 次连发）、0x03 UAV_STATE（变化即发 +
+    1 Hz 保活）；上行 0x10 MISSION_START（任务号 1..5，魔数 0x5A5A，按
+    seq + mission_id 窗口去重后发布 /car/mission_cmd）。
+    链路对小车 ESP32-P4 + ESP32-C6 串口 WiFi 透传桥完全透明：C6 只搬字节，
+    P4 按同一套 12B 帧解析。本包订阅定位/任务话题拿数据，只负责传输与安全校验。
+    急停/立即降落严禁进入本协议，紧急接管一律走遥控器硬链路。
   </description>
 
   <maintainer email="calxn29@qq.com">Cayssmet</maintainer>
@@ -18,6 +18,7 @@
 
   <depend>rclpy</depend>
   <depend>geometry_msgs</depend>
+  <depend>uav_interfaces</depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

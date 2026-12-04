@@ -7,7 +7,7 @@ package_name = "pos_link"
 
 setup(
     name=package_name,
-    version="1.2.0",
+    version="2.0.0",
     packages=[package_name],
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
@@ -19,7 +19,7 @@ setup(
     zip_safe=True,
     maintainer="Cayssmet",
     maintainer_email="calxn29@qq.com",
-    description="ESP32-S3 坐标链路：TCP 定长帧 → /esp32/position",
+    description="pos_link v4：树莓派 ↔ 小车 12B 双向 TCP（透明兼容 ESP32-P4 + C6 透传桥）",
     license="MIT",
     tests_require=["pytest"],
     entry_points={
