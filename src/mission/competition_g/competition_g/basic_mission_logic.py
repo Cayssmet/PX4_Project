@@ -178,6 +178,7 @@ class BasicMissionStateMachine:
         fence_y_min_m: float = 0.05,
         fence_y_max_m: float = 3.75,
         scale_fence_with_field: bool = True,
+        takeoff_inset_m: float = 0.0,
         waypoint_dwell_sec: float = 1.0,
         home_dwell_sec: float = 2.0,
         wp_tol_m: float = 0.18,
@@ -211,6 +212,9 @@ class BasicMissionStateMachine:
             raise ValueError("y_rows_m 不能为空")
         self.y_rows_m = tuple(_require_finite(v, "y_rows_m") for v in y_rows_m)
 
+        self.takeoff_inset_m = _require_non_negative(
+            takeoff_inset_m, "takeoff_inset_m"
+        )
         self.waypoint_dwell_sec = _require_non_negative(
             waypoint_dwell_sec, "waypoint_dwell_sec"
         )
@@ -576,7 +580,7 @@ class BasicMissionStateMachine:
             setpoint = (self.origin_x, self.origin_y)
             if status.armed:
                 self._set_phase(Phase.TAKEOFF, now, event="已解锁，开始爬升")
-                setpoint = (self.origin_x, self.origin_y)
+                setpoint = self._takeoff_setpoint_odom()
             elif now - self._phase_start > self.arm_timeout_s:
                 return self._abort(
                     "等待 armed 超时，停流回退 ABORTED",
@@ -585,7 +589,7 @@ class BasicMissionStateMachine:
                 )
 
         elif self.phase is Phase.TAKEOFF:
-            setpoint = (self.origin_x, self.origin_y)
+            setpoint = self._takeoff_setpoint_odom()
             issue = self._airborne_safety_issue(
                 status, pose, now, self.takeoff_timeout_s
             )
@@ -722,9 +726,25 @@ class BasicMissionStateMachine:
     # ------------------------------------------------------------------
     # 内部辅助
     # ------------------------------------------------------------------
+    def _takeoff_setpoint_odom(self) -> tuple[float, float]:
+        """起飞爬升目标：向开阔场地内侧偏移 takeoff_inset_m，防角落护网挂碰。"""
+        if self.takeoff_inset_m <= 0.0:
+            return (self.origin_x, self.origin_y)
+        fx = _clamp(
+            self.home_field_x_m + self.takeoff_inset_m,
+            self._fs_x_min,
+            self._fs_x_max,
+        )
+        fy = _clamp(
+            self.home_field_y_m + self.takeoff_inset_m,
+            self._fs_y_min,
+            self._fs_y_max,
+        )
+        return self.field_to_odom(fx, fy)
+
     def _scale_bound(self, value: float, home: float) -> float:
-        """围栏边界以 H 为中心随 field_scale 缩放；关闭时保持绝对值。"""
-        if not self.scale_fence_with_field:
+        """围栏上界随 field_scale 缩放；下界（H 后/右侧）不缩小，保起飞裕量。"""
+        if not self.scale_fence_with_field or value < home:
             return value
         return home + (value - home) * self.field_scale
 

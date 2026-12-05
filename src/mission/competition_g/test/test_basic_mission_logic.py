@@ -350,9 +350,30 @@ def test_field_scale_out_of_range_rejected(scale):
 
 def test_scale_fence_option():
     scaled = new_logic(field_scale=0.4, scale_fence_with_field=True)
-    assert scaled.fence_field == pytest.approx((0.23, 2.03, 0.23, 1.71))
+    # 上界随 field_scale 缩放，下界（H 后/右侧）不缩小以保起飞安全裕量
+    assert scaled.fence_field == pytest.approx((0.05, 2.03, 0.05, 1.71))
     unscaled = new_logic(field_scale=0.4, scale_fence_with_field=False)
     assert unscaled.fence_field == pytest.approx((0.05, 4.55, 0.05, 3.75))
+
+
+def test_takeoff_inset_shifts_takeoff_setpoint_inward():
+    logic = new_logic(takeoff_inset_m=0.15)
+    ok, _ = logic.start(make_status(), make_pose(1.0, 2.0), 0.0)
+    assert ok
+    # PREARM/WAIT_OFFBOARD 期间在地面仍保持原点
+    r_pre = logic.step(make_status(), make_pose(1.0, 2.0), False, 0.1)
+    assert r_pre.setpoint == pytest.approx((1.0, 2.0))
+    logic.step(make_status(), make_pose(1.0, 2.0), False, 2.0)
+    logic.step(make_status(in_offboard=True), make_pose(1.0, 2.0), False, 2.1)
+    # 解锁进入 TAKEOFF 后目标点向开阔场内侧 (+0.15, +0.15) 偏移
+    r_tko = logic.step(
+        make_status(in_offboard=True, armed=True),
+        make_pose(1.0, 2.0),
+        False,
+        2.2,
+    )
+    assert r_tko.phase is Phase.TAKEOFF
+    assert r_tko.setpoint == pytest.approx((1.15, 2.15))
 
 
 # ---------------------------------------------------------------------------

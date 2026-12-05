@@ -84,6 +84,7 @@ class BasicMissionNode(Node):
         self.declare_parameter("fence_y_min_m", 0.05)
         self.declare_parameter("fence_y_max_m", 3.75)
         self.declare_parameter("scale_fence_with_field", True)
+        self.declare_parameter("takeoff_inset_m", 0.15)
 
         # ---- 时序 ----
         self.declare_parameter("waypoint_dwell_sec", 1.0)
@@ -132,6 +133,7 @@ class BasicMissionNode(Node):
             scale_fence_with_field=bool(
                 self._param("scale_fence_with_field")
             ),
+            takeoff_inset_m=float(self._param("takeoff_inset_m")),
             waypoint_dwell_sec=float(self._param("waypoint_dwell_sec")),
             home_dwell_sec=float(self._param("home_dwell_sec")),
             wp_tol_m=float(self._param("wp_tol_m")),
