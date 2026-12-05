@@ -1100,7 +1100,17 @@ namespace lslidar_driver
 							scan->intensities[point_idx + count_num] = points[i + 3000].intensity;
 						}*/
 					}
-					scan_pub->publish(std::move(scan));
+					{
+						size_t valid_rays = 0;
+						for (float rv : scan->ranges) {
+							if (std::isfinite(rv) && rv >= 0.2f && rv <= 10.0f) {
+								++valid_rays;
+							}
+						}
+						if (valid_rays >= 30) {
+							scan_pub->publish(std::move(scan));
+						}
+					}
 				}
 				if (pubPointCloud2)
 				{
@@ -1256,7 +1266,17 @@ namespace lslidar_driver
 					}
 					
 
-					scan_pub->publish(std::move(scan));
+					{
+						size_t valid_rays = 0;
+						for (float rv : scan->ranges) {
+							if (std::isfinite(rv) && rv >= 0.2f && rv <= 10.0f) {
+								++valid_rays;
+							}
+						}
+						if (valid_rays >= 30) {
+							scan_pub->publish(std::move(scan));
+						}
+					}
 				}
 				if (pubPointCloud2)
 				{

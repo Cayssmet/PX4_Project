@@ -47,9 +47,9 @@ options = {
 MAP_BUILDER.use_trajectory_builder_2d = true
 
 -- 2D轨迹构建器参数配置
-TRAJECTORY_BUILDER_2D.submaps.num_range_data = 35  -- 每个子图包含的激光扫描次数
+TRAJECTORY_BUILDER_2D.submaps.num_range_data = 120 -- 全图 2 分钟装进 1~2 张子图，避免频繁切子图
 TRAJECTORY_BUILDER_2D.min_range = 0.2               -- 与雷达一致的最小检测范围（米）
-TRAJECTORY_BUILDER_2D.max_range = 7.              -- 4x5m比赛场地：保留边界特征并排除更远场外杂波
+TRAJECTORY_BUILDER_2D.max_range = 10.               -- 1.8m 高空确保稳吃教室外墙特征，不缺有效点
 TRAJECTORY_BUILDER_2D.missing_data_ray_length = 5. -- 缺失数据的射线长度（米）
 TRAJECTORY_BUILDER_2D.use_imu_data = false         -- 不使用IMU数据
 
@@ -66,6 +66,7 @@ TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 100.  -- 细匹配同
 POSE_GRAPH.optimization_problem.huber_scale = 1e2  -- Huber损失函数尺度参数
 POSE_GRAPH.optimization_problem.ceres_solver_options.num_threads = 4  -- 匹配当前 Ceres 编译上限
 POSE_GRAPH.optimize_every_n_nodes = 0             -- 短程比赛关闭周期全局优化，避免map跳变
+POSE_GRAPH.constraint_builder.sampling_ratio = 0.0 -- 彻底关闭后台闭环约束匹配，杜绝残帧误匹配跳变
 POSE_GRAPH.constraint_builder.min_score = 0.65     -- 约束构建的最小分数阈值
 
 -- 返回配置选项
