@@ -170,9 +170,13 @@ class BasicMissionStateMachine:
         home_field_x_m: float = 0.35,
         home_field_y_m: float = 0.35,
         field_scale: float = 1.0,
+        patrol_axis: str = "x_first",
         x_min_m: float = 0.55,
         x_max_m: float = 4.25,
         y_rows_m: tuple[float, ...] = (0.55, 1.20, 2.00, 2.80, 3.45),
+        x_cols_m: tuple[float, ...] = (0.55, 1.20, 2.00, 2.80, 3.60, 4.25),
+        y_min_m: float = 0.55,
+        y_max_m: float = 3.35,
         fence_x_min_m: float = 0.05,
         fence_x_max_m: float = 4.55,
         fence_y_min_m: float = 0.05,
@@ -204,6 +208,13 @@ class BasicMissionStateMachine:
                 % (FIELD_SCALE_MIN, FIELD_SCALE_MAX, field_scale)
             )
 
+        axis = str(patrol_axis).strip().lower()
+        if axis not in ("x_first", "y_first"):
+            raise ValueError(
+                f"patrol_axis 必须为 'x_first' 或 'y_first'，收到 {patrol_axis!r}"
+            )
+        self.patrol_axis = axis
+
         self.x_min_m = _require_finite(x_min_m, "x_min_m")
         self.x_max_m = _require_finite(x_max_m, "x_max_m")
         if self.x_min_m >= self.x_max_m:
@@ -211,6 +222,14 @@ class BasicMissionStateMachine:
         if not y_rows_m:
             raise ValueError("y_rows_m 不能为空")
         self.y_rows_m = tuple(_require_finite(v, "y_rows_m") for v in y_rows_m)
+
+        self.y_min_m = _require_finite(y_min_m, "y_min_m")
+        self.y_max_m = _require_finite(y_max_m, "y_max_m")
+        if self.y_min_m >= self.y_max_m:
+            raise ValueError("y_min_m 必须小于 y_max_m")
+        if not x_cols_m:
+            raise ValueError("x_cols_m 不能为空")
+        self.x_cols_m = tuple(_require_finite(v, "x_cols_m") for v in x_cols_m)
 
         self.takeoff_inset_m = _require_non_negative(
             takeoff_inset_m, "takeoff_inset_m"
@@ -749,8 +768,34 @@ class BasicMissionStateMachine:
         return home + (value - home) * self.field_scale
 
     def _build_patrol_waypoints(self) -> list[tuple[float, float]]:
-        """生成 5 行蛇形航点（field 坐标），并按生效围栏裁剪。"""
+        """生成蛇形航点（field 坐标），并按生效围栏裁剪。
+
+        - ``y_first``：沿 6 列推进（先左移扫 Y，前进一格再右移），偶数扫完后
+          Y 坐标回到起飞点同侧，返航 H 点仅需单轴直线后退。
+        - ``x_first``：沿 5 行推进（先前进扫 X，左移一格再后退）。
+        """
         waypoints: list[tuple[float, float]] = []
+        if self.patrol_axis == "y_first":
+            for col_index, x_base in enumerate(self.x_cols_m):
+                if col_index % 2 == 0:
+                    y_values = (self.y_min_m, self.y_max_m)
+                else:
+                    y_values = (self.y_max_m, self.y_min_m)
+                for y_base in y_values:
+                    field_x = self.home_field_x_m + (
+                        x_base - self.home_field_x_m
+                    ) * self.field_scale
+                    field_y = self.home_field_y_m + (
+                        y_base - self.home_field_y_m
+                    ) * self.field_scale
+                    waypoints.append(
+                        (
+                            _clamp(field_x, self._fs_x_min, self._fs_x_max),
+                            _clamp(field_y, self._fs_y_min, self._fs_y_max),
+                        )
+                    )
+            return waypoints
+
         for row_index, y_base in enumerate(self.y_rows_m):
             if row_index % 2 == 0:
                 x_values = (self.x_min_m, self.x_max_m)

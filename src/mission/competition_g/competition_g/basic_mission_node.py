@@ -74,11 +74,17 @@ class BasicMissionNode(Node):
         self.declare_parameter("home_field_x_m", 0.35)
         self.declare_parameter("home_field_y_m", 0.35)
         self.declare_parameter("field_scale", 1.0)
+        self.declare_parameter("patrol_axis", "y_first")
         self.declare_parameter("x_min_m", 0.55)
         self.declare_parameter("x_max_m", 4.25)
         self.declare_parameter(
-            "y_rows_m", [0.55, 1.20, 2.00, 2.80, 3.45]
+            "y_rows_m", [0.55, 1.20, 2.00, 2.80, 3.35]
         )
+        self.declare_parameter(
+            "x_cols_m", [0.55, 1.20, 2.00, 2.80, 3.60, 4.25]
+        )
+        self.declare_parameter("y_min_m", 0.55)
+        self.declare_parameter("y_max_m", 3.35)
         self.declare_parameter("fence_x_min_m", 0.05)
         self.declare_parameter("fence_x_max_m", 4.55)
         self.declare_parameter("fence_y_min_m", 0.05)
@@ -121,11 +127,17 @@ class BasicMissionNode(Node):
             home_field_x_m=float(self._param("home_field_x_m")),
             home_field_y_m=float(self._param("home_field_y_m")),
             field_scale=float(self._param("field_scale")),
+            patrol_axis=str(self._param("patrol_axis")),
             x_min_m=float(self._param("x_min_m")),
             x_max_m=float(self._param("x_max_m")),
             y_rows_m=tuple(
                 float(v) for v in list(self._param("y_rows_m"))
             ),
+            x_cols_m=tuple(
+                float(v) for v in list(self._param("x_cols_m"))
+            ),
+            y_min_m=float(self._param("y_min_m")),
+            y_max_m=float(self._param("y_max_m")),
             fence_x_min_m=float(self._param("fence_x_min_m")),
             fence_x_max_m=float(self._param("fence_x_max_m")),
             fence_y_min_m=float(self._param("fence_y_min_m")),

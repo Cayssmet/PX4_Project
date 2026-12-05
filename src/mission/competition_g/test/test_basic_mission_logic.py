@@ -379,6 +379,51 @@ def test_takeoff_inset_shifts_takeoff_setpoint_inward():
 # ---------------------------------------------------------------------------
 # 蛇形航点与电子围栏
 # ---------------------------------------------------------------------------
+def test_snake_waypoint_order_y_first_six_columns():
+    logic = new_logic(
+        patrol_axis="y_first",
+        home_field_x_m=0.50,
+        home_field_y_m=0.50,
+        x_cols_m=(0.55, 1.20, 2.00, 2.80, 3.60, 4.25),
+        y_min_m=0.55,
+        y_max_m=3.35,
+    )
+    expected = [
+        (0.55, 0.55),
+        (0.55, 3.35),
+        (1.20, 3.35),
+        (1.20, 0.55),
+        (2.00, 0.55),
+        (2.00, 3.35),
+        (2.80, 3.35),
+        (2.80, 0.55),
+        (3.60, 0.55),
+        (3.60, 3.35),
+        (4.25, 3.35),
+        (4.25, 0.55),
+    ]
+    assert logic.total_waypoints == 12
+    assert list(logic.patrol_waypoints_field) == expected
+    # 最后一点 Y=0.55 与起飞点 H(0.50, 0.50) 同侧，返航纯单轴直线后退
+    assert abs(logic.patrol_waypoints_field[-1][1] - 0.50) <= 0.06
+
+
+def test_snake_y_first_scaled_and_validation():
+    logic = new_logic(
+        patrol_axis="y_first",
+        home_field_x_m=0.50,
+        home_field_y_m=0.50,
+        field_scale=0.4,
+    )
+    assert logic.total_waypoints == 12
+    # 最后一点 (0.50 + 3.75*0.4, 0.50 + 0.05*0.4) = (2.00, 0.52)
+    assert logic.patrol_waypoints_field[-1] == pytest.approx((2.00, 0.52))
+    with pytest.raises(ValueError):
+        new_logic(patrol_axis="z_first")
+    with pytest.raises(ValueError):
+        new_logic(patrol_axis="y_first", y_min_m=3.0, y_max_m=2.0)
+
+
 def test_snake_waypoint_order_full_size():
     logic = new_logic()
     expected = [
