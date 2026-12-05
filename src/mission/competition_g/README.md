@@ -1,6 +1,19 @@
-# competition_g v0.2.0 —— 自动 Offboard 实飞验证
+# competition_g v0.3.0 —— G 题任务层
 
-本包当前交付 **`offboard_test_node`**：按渐进式步骤自动完成
+> **v0.3.0 新增 G 题基本部分（选项 1）自主巡逻 `basic_mission_node`**：
+> 车端 `mission_id=1` 或 `/mission/start=true` 一键启动 → 起飞 1.8 m →
+> 5 行蛇形覆盖 4.8 m × 4.0 m 巡防区（10 个航点，27.2 m）→ 返航
+> H(0.35, 0.35) m 稳停 2 s → 降落 → 落地安全确认后上锁；同时按 1 Hz 发布
+> `/field/current_pose` 供 `pos_link` 上报小车。一键启动：
+>
+> ```bash
+> ros2 launch competition_g basic_mission.launch.py enable_uplink:=true
+> ```
+>
+> 参数见 `config/basic_mission.yaml`，单测见 `test/test_basic_mission_logic.py`。
+> 原有 `offboard_test_node`（hover / line / box）完整保留，互不影响。
+
+本包同时交付 **`offboard_test_node`**：按渐进式步骤自动完成
 `起飞 → 悬停/航点 → 降落 → 上锁`，用于在正式任务层（选项 1/2/5）之前
 先验证整条链路：
 

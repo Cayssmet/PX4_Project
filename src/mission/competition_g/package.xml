@@ -2,13 +2,14 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>competition_g</name>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
   <description>
-    2023 电赛 G 题《空地协同智能消防》任务层（v0.2.0）。
-    当前提供自动 Offboard 实飞验证节点 offboard_test_node：
-    hover / line / box 三种渐进式模式，串联 map_coordinate_node ->
-    position_pid_controller -> px4_offboard，带启动硬门控、人工接管熔断、
-    电子围栏与空中异常安全降落。不直接产生控制量，只发设定点与飞控命令。
+    2023 电赛 G 题《空地协同智能消防》任务层（v0.3.0）。
+    提供 G 题基本部分（选项 1）自主巡逻节点 basic_mission_node：起飞 18 dm、
+    5 行蛇形覆盖 4.8 m x 4.0 m 巡防区、1 Hz 场地坐标上报小车、返航
+    H(0.35, 0.35) m 稳停 2 s 后降落并做落地安全确认；同时保留 offboard_test_node
+    （hover / line / box）用于渐进式链路验证。带启动硬门控、人工接管熔断、
+    矩形电子围栏与空中异常安全降落，不直接产生控制量。
   </description>
 
   <maintainer email="ljz@example.com">ljz</maintainer>
@@ -20,6 +21,14 @@
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>uav_interfaces</exec_depend>
+  <!-- basic_mission.launch.py 一键拉起的运行期依赖 -->
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>lslidar_driver</exec_depend>
+  <exec_depend>cartographer_ros</exec_depend>
+  <exec_depend>cartographer_config</exec_depend>
+  <exec_depend>map_coordinate_provider</exec_depend>
+  <exec_depend>px4_offboard</exec_depend>
+  <exec_depend>pos_link</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
