@@ -339,6 +339,50 @@ def test_ev_keepalive_is_independent_of_uplink_state():
         enable_uplink=True, want_pose=True, pose_fresh=True)
 
 
+def test_plan_position_setpoint_target_prearm_and_stale():
+    # 未开流直接停发
+    assert fg.plan_position_setpoint(
+        streaming=False, target_pose=(1.0, 2.0), target_pose_age_s=0.05,
+        target_altitude_m=1.2) is None
+
+    # 新鲜目标点 + 目标高度
+    plan = fg.plan_position_setpoint(
+        streaming=True, target_pose=(0.6, -0.2), target_pose_age_s=0.1,
+        target_pose_timeout_s=1.0, target_altitude_m=1.2)
+    assert plan is not None
+    assert plan.x == 0.6 and plan.y == -0.2 and plan.altitude_m == 1.2
+    assert plan.source == "target_pose"
+
+    # PREARM 尚无目标点时用当前新鲜位姿锁原地
+    pre = fg.plan_position_setpoint(
+        streaming=True, target_pose=None, target_pose_age_s=None,
+        zero_when_missing=True, current_pose=(0.1, 0.2),
+        current_pose_fresh=True, target_altitude_m=1.2)
+    assert pre is not None and pre.source == "prearm_hold"
+    assert pre.x == 0.1 and pre.y == 0.2 and pre.altitude_m == 1.2
+
+    # 目标过期且非 PREARM 必须停发
+    assert fg.plan_position_setpoint(
+        streaming=True, target_pose=(0.6, -0.2), target_pose_age_s=1.5,
+        target_pose_timeout_s=1.0, zero_when_missing=False,
+        target_altitude_m=1.2) is None
+
+    # 非有限目标或无任何有效高度必须停发
+    assert fg.plan_position_setpoint(
+        streaming=True, target_pose=(fg.NAN, 0.0), target_pose_age_s=0.05,
+        target_altitude_m=1.2) is None
+    assert fg.plan_position_setpoint(
+        streaming=True, target_pose=(0.0, 0.0), target_pose_age_s=0.05,
+        target_altitude_m=fg.NAN, current_height_m=fg.NAN,
+        height_valid=False) is None
+
+    # 无目标高度时退回新鲜当前高度
+    fb = fg.plan_position_setpoint(
+        streaming=True, target_pose=(0.0, 0.0), target_pose_age_s=0.05,
+        target_altitude_m=fg.NAN, current_height_m=1.15, height_valid=True)
+    assert fb is not None and fb.altitude_m == 1.15
+
+
 def test_ack_filter_ignores_routine_512():
     assert not fg.should_record_ack(512)
     assert fg.should_record_ack(176)

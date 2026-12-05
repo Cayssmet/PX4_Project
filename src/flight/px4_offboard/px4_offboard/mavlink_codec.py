@@ -208,6 +208,14 @@ VELOCITY_XY_POSITION_Z_MASK = (X_IGNORE | Y_IGNORE | VZ_IGNORE
 VELOCITY_XY_POSITION_Z_YAW_MASK = (X_IGNORE | Y_IGNORE | VZ_IGNORE
                                    | ACC_IGNORE | YAW_RATE_IGNORE)
 
+#: 全位置 + 固定航向版：XYZ 位置 + **yaw 角生效**，速度/加速度/yaw_rate 全部忽略。
+#: = VEL_IGNORE(0x038) | ACC_IGNORE(0x1C0) | YAW_RATE_IGNORE(0x800) = **0x09F8**
+#: 由 PX4 内部 100 Hz EKF2 位置环闭环跟踪目标点（受 MPC_XY_VEL_MAX / MPC_XY_CRUISE 限速）。
+POSITION_XYZ_YAW_MASK = VEL_IGNORE | ACC_IGNORE | YAW_RATE_IGNORE
+
+#: 全位置 + 偏航角速度版：XYZ 位置 + yaw_rate 生效，速度/加速度/yaw 角忽略 = **0x05F8**
+POSITION_XYZ_YAW_RATE_MASK = VEL_IGNORE | ACC_IGNORE | YAW_IGNORE
+
 
 # MAV_PARAM_TYPE
 MAV_PARAM_TYPE = {

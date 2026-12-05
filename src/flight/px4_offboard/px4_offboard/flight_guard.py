@@ -105,6 +105,16 @@ class SetpointPlan:
     source: str
 
 
+@dataclass(frozen=True)
+class PositionSetpointPlan:
+    """一帧原生位置目标 SET_POSITION_TARGET_LOCAL_NED 的纯数据计划（仍是 ENU 坐标）。"""
+
+    x: float
+    y: float
+    altitude_m: float
+    source: str
+
+
 class FlightGuard:
     """安全门控与人工接管状态机。
 
@@ -379,6 +389,59 @@ def plan_setpoint(*, streaming: bool, cmd_vel=None, cmd_vel_age_s=None,
     return SetpointPlan(vx=vx, vy=vy, vz=vz, yaw_rate=yaw_rate,
                         altitude_m=altitude, use_position_z=use_position_z,
                         source=source)
+
+
+def plan_position_setpoint(
+        *, streaming: bool, target_pose=None, target_pose_age_s=None,
+        target_pose_timeout_s: float = 1.0,
+        zero_when_missing: bool = False,
+        current_pose=None, current_pose_fresh: bool = False,
+        target_altitude_m: float = NAN,
+        current_height_m: float = NAN,
+        height_valid: bool = False) -> PositionSetpointPlan | None:
+    """决定原生位置模式下这一拍发什么 ENU 位置设定点；返回 None 表示停发。
+
+    * 有新鲜 `/pid/target_pose` → 用它 `(tx, ty)`；
+    * 尚无 `/pid/target_pose` 但处于 PREARM 预热期且当前定位新鲜 → 锁当前 `(cx, cy)`；
+    * 其它情况 → None（过期即停发，绝不发旧目标）。
+    * 高度优先用有限 `target_altitude_m`，退回新鲜 `current_height_m`；两者均无效则返回 None。
+    """
+    if not streaming:
+        return None
+
+    fresh_target = (
+        target_pose is not None
+        and target_pose_age_s is not None
+        and _is_finite(target_pose_age_s)
+        and float(target_pose_age_s) <= float(target_pose_timeout_s)
+    )
+    if fresh_target:
+        try:
+            tx, ty = float(target_pose[0]), float(target_pose[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (_is_finite(tx) and _is_finite(ty)):
+            return None
+        source = "target_pose"
+    elif zero_when_missing and current_pose_fresh and current_pose is not None:
+        try:
+            tx, ty = float(current_pose[0]), float(current_pose[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (_is_finite(tx) and _is_finite(ty)):
+            return None
+        source = "prearm_hold"
+    else:
+        return None
+
+    if _is_finite(target_altitude_m):
+        altitude = float(target_altitude_m)
+    elif height_valid and _is_finite(current_height_m):
+        altitude = float(current_height_m)
+    else:
+        return None
+
+    return PositionSetpointPlan(x=tx, y=ty, altitude_m=altitude, source=source)
 
 
 def evaluate_ev_health(estimator_status, estimator_age_s,

@@ -44,8 +44,12 @@ px4_node:
     setpoint_hz: 10.0            # 必须 ≥2 Hz；低于 PX4 COM_OF_LOSS_T 会掉 Offboard
     pose_topic: "/map/current_pose"
     cmd_vel_topic: "/pid/cmd_vel"
+    target_pose_topic: "/pid/target_pose"
     pose_timeout_ms: 300.0       # EV 位姿过期即停发，绝不喂旧值
     cmd_vel_timeout_ms: 300.0
+    target_pose_timeout_ms: 1000.0
+    # "velocity" = 速度模式（/pid/cmd_vel）；"position" = PX4 原生 100 Hz 位置环（/pid/target_pose）
+    control_mode: "velocity"
 
     # true：串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控按固定频率发
     # LOCAL_POSITION_NED/ATTITUDE/EXTENDED_SYS_STATE/ESTIMATOR_STATUS/TIMESYNC，

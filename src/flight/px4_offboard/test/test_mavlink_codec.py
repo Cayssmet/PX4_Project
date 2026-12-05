@@ -386,6 +386,39 @@ def test_velocity_xy_position_z_yaw_mask():
     assert m & mc.FORCE_SET == 0
 
 
+def test_position_xyz_yaw_mask():
+    """原生位置模式掩码：XYZ+YAW 生效，速度/加速度/YAW_RATE/FORCE_SET 严格正确。"""
+    m = mc.POSITION_XYZ_YAW_MASK
+    assert m == 0x09F8
+    assert (m & mc.POS_IGNORE) == 0, "XYZ 位置必须全部生效"
+    assert (m & mc.VEL_IGNORE) == mc.VEL_IGNORE, "速度三轴必须忽略"
+    assert (m & mc.ACC_IGNORE) == mc.ACC_IGNORE, "加速度三轴必须忽略"
+    assert (m & mc.FORCE_SET) == 0, "FORCE_SET 不能置位"
+    assert (m & mc.YAW_IGNORE) == 0, "固定 yaw 角必须生效"
+    assert m & mc.YAW_RATE_IGNORE
+
+    m2 = mc.POSITION_XYZ_YAW_RATE_MASK
+    assert m2 == 0x05F8
+    assert (m2 & mc.POS_IGNORE) == 0
+    assert (m2 & mc.VEL_IGNORE) == mc.VEL_IGNORE
+    assert (m2 & mc.ACC_IGNORE) == mc.ACC_IGNORE
+    assert (m2 & mc.FORCE_SET) == 0
+    assert m2 & mc.YAW_IGNORE
+    assert (m2 & mc.YAW_RATE_IGNORE) == 0
+
+    enc = mc.MavlinkEncoder()
+    frame = enc.set_position_target_local_ned(
+        2000, x=0.5, y=-0.3, z=-1.2, yaw=1.5707963,
+        type_mask=mc.POSITION_XYZ_YAW_MASK)
+    mid, payload, ok = mc.MavlinkParser().feed(frame)[0]
+    assert mid == mc.MSG_SET_POSITION_TARGET_LOCAL_NED and ok is True
+    vals = struct.unpack("<IfffffffffffHBBB", payload)
+    assert vals[0] == 2000
+    assert abs(vals[1] - 0.5) < 1e-6 and abs(vals[2] - (-0.3)) < 1e-6
+    assert abs(vals[3] - (-1.2)) < 1e-6 and abs(vals[10] - 1.5707963) < 1e-5
+    assert vals[12] == 0x09F8
+
+
 def test_timesync_golden_and_roundtrip():
     """TIMESYNC(111) 与 pymavlink 逐字节一致，且兼容 v2 尾部零裁剪解码。"""
     enc = mc.MavlinkEncoder(sysid=255, compid=190)

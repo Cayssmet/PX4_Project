@@ -40,6 +40,7 @@ def generate_launch_description():
     takeoff_alt_m = LaunchConfiguration("takeoff_alt_m")
     auto_start = LaunchConfiguration("auto_start")
     hold_yaw_rad = LaunchConfiguration("hold_yaw_rad")
+    control_mode = LaunchConfiguration("control_mode")
 
     declare_args = [
         DeclareLaunchArgument(
@@ -73,6 +74,11 @@ def generate_launch_description():
             "hold_yaw_rad",
             default_value="0.0",
             description="px4_offboard 锁定的航向（ENU 弧度）",
+        ),
+        DeclareLaunchArgument(
+            "control_mode",
+            default_value="position",
+            description="px4_offboard 控制模式：position（PX4 原生位置环，推荐）/ velocity",
         ),
     ]
 
@@ -159,6 +165,7 @@ def generate_launch_description():
                 "send_setpoint": True,
                 "ev_msg_type": "odometry",
                 "use_message_interval": True,
+                "control_mode": ParameterValue(control_mode, value_type=str),
                 "altitude_mode": "position_z",
                 "target_altitude_m": ParameterValue(
                     takeoff_alt_m, value_type=float

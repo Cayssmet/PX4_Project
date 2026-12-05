@@ -88,9 +88,14 @@ class Px4Node(Node):
         self.declare_parameter("setpoint_hz", 10.0)
         self.declare_parameter("pose_topic", "/map/current_pose")
         self.declare_parameter("cmd_vel_topic", "/pid/cmd_vel")
+        self.declare_parameter("target_pose_topic", "/pid/target_pose")
         self.declare_parameter("command_topic", "/flight/command")
         self.declare_parameter("pose_timeout_ms", 300.0)
         self.declare_parameter("cmd_vel_timeout_ms", 300.0)
+        self.declare_parameter("target_pose_timeout_ms", 1000.0)
+        # "velocity" = 速度控制（/pid/cmd_vel）；
+        # "position" = PX4 原生 100 Hz 位置控制（/pid/target_pose，mask=0x09F8）
+        self.declare_parameter("control_mode", "velocity")
         # "odometry" = ODOMETRY(331)（推荐）；"vpe" = VISION_POSITION_ESTIMATE(102)
         self.declare_parameter("ev_msg_type", "odometry")
         # True 时串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控按频率发流，
@@ -136,6 +141,12 @@ class Px4Node(Node):
                              if float(p("setpoint_hz").value) > 0 else 0.0)
         self._pose_timeout_s = float(p("pose_timeout_ms").value) / 1000.0
         self._cmd_vel_timeout_s = float(p("cmd_vel_timeout_ms").value) / 1000.0
+        self._target_pose_timeout_s = float(p("target_pose_timeout_ms").value) / 1000.0
+        self._control_mode = str(p("control_mode").value).strip().lower()
+        if self._control_mode not in ("velocity", "position"):
+            self.get_logger().warning(
+                f"control_mode='{self._control_mode}' 不认识，退回 'velocity'（只认 velocity / position）")
+            self._control_mode = "velocity"
 
         self._ev_msg_type = str(p("ev_msg_type").value).strip().lower()
         if self._ev_msg_type not in ("odometry", "vpe"):
@@ -181,6 +192,8 @@ class Px4Node(Node):
         self._pose_t = 0.0
         self._sp = None              # (vx, vy, vz, yaw_rate)        —— map(ENU) 世界系速度
         self._sp_t = 0.0
+        self._target_pose = None     # (x, y)                        —— map(ENU) 目标位置
+        self._target_pose_t = 0.0
         self._vpe_sent = 0
         self._odom_sent = 0
         self._ev_reset_counter = 0
@@ -218,10 +231,12 @@ class Px4Node(Node):
                 PoseStamped, str(p("pose_topic").value), self._on_pose, 10)
             self.create_subscription(
                 TwistStamped, str(p("cmd_vel_topic").value), self._on_cmd_vel, 10)
+            self.create_subscription(
+                PoseStamped, str(p("target_pose_topic").value), self._on_target_pose, 10)
             ev_name = "ODOMETRY(331)" if self._ev_msg_type == "odometry" \
                 else "VISION_POSITION_ESTIMATE(102)"
             self.get_logger().warn(
-                "★ 上行已启用（enable_uplink=true）：本节点会向飞控发送"
+                f"★ 上行已启用（enable_uplink=true, control_mode={self._control_mode}）：本节点会向飞控发送"
                 f"{' ' + ev_name if self._want_pose else ''}"
                 f"{' SET_POSITION_TARGET_LOCAL_NED' if self._want_sp else ''}"
                 "，并接受 /flight/command。地面验证请拆桨；视觉位姿会把 EKF2 "
@@ -480,6 +495,7 @@ class Px4Node(Node):
         with self._lock:
             pose, pose_t = self._pose, self._pose_t
             sp, sp_t = self._sp, self._sp_t
+            target_pose, target_pose_t = self._target_pose, self._target_pose_t
             lpn, lpn_t = self._lpn, self._lpn_t
             streaming = self._guard.should_send_setpoint()
             allow_prearm_zero = self._guard.allow_prearm_zero
@@ -514,6 +530,44 @@ class Px4Node(Node):
 
         height_valid = bool(lpn is not None
                             and (now - lpn_t) <= self._stale_s)
+        current_height_m = float(lpn["height"]) if lpn is not None else fg.NAN
+
+        if self._control_mode == "position":
+            pos_plan = fg.plan_position_setpoint(
+                streaming=streaming,
+                target_pose=target_pose,
+                target_pose_age_s=((now - target_pose_t)
+                                   if target_pose is not None else None),
+                target_pose_timeout_s=self._target_pose_timeout_s,
+                zero_when_missing=allow_prearm_zero,
+                current_pose=(pose[0], pose[1]) if pose is not None else None,
+                current_pose_fresh=pose_fresh,
+                target_altitude_m=target_alt,
+                current_height_m=current_height_m,
+                height_valid=height_valid)
+            if (self._want_sp and self._sp_interval > 0.0
+                    and pos_plan is not None and now >= self._next_sp):
+                xn, ye, zd = frames.map_position_to_px4(
+                    (pos_plan.x, pos_plan.y, pos_plan.altitude_m))
+                t_ms = int(now * 1000.0) & 0xFFFFFFFF
+                hold_yaw_rad = self._hold_yaw_rad
+                hold_yaw = math.isfinite(hold_yaw_rad)
+                if hold_yaw:
+                    type_mask = mc.POSITION_XYZ_YAW_MASK
+                    yaw_cmd = frames.map_yaw_to_px4(hold_yaw_rad)
+                    self._yaw_hold_sent += 1
+                else:
+                    type_mask = mc.POSITION_XYZ_YAW_RATE_MASK
+                    yaw_cmd = 0.0
+                self._write(ser, enc.set_position_target_local_ned(
+                    t_ms, x=xn, y=ye, z=zd, yaw=yaw_cmd, yaw_rate=0.0,
+                    type_mask=type_mask))
+                self._sp_pos_z += 1
+                if pos_plan.source == "prearm_hold":
+                    self._sp_prearm += 1
+                self._next_sp = now + self._sp_interval
+            return
+
         plan = fg.plan_setpoint(
             streaming=streaming,
             cmd_vel=sp,
@@ -521,8 +575,7 @@ class Px4Node(Node):
             cmd_vel_timeout_s=self._cmd_vel_timeout_s,
             zero_when_missing=allow_prearm_zero,
             target_altitude_m=target_alt,
-            current_height_m=(float(lpn["height"]) if lpn is not None
-                              else fg.NAN),
+            current_height_m=current_height_m,
             height_valid=height_valid,
             altitude_mode=self._alt_mode)
 
@@ -659,7 +712,16 @@ class Px4Node(Node):
                         float(t.angular.z))
             self._sp_t = time.monotonic()
             # 已经有真实速度指令，不再需要 PREARM 零速度兜底
-            self._guard.note_cmd_vel()
+            if self._control_mode == "velocity":
+                self._guard.note_cmd_vel()
+
+    def _on_target_pose(self, msg):
+        p = msg.pose.position
+        with self._lock:
+            self._target_pose = (float(p.x), float(p.y))
+            self._target_pose_t = time.monotonic()
+            if self._control_mode == "position":
+                self._guard.note_cmd_vel()
 
     def _on_flight_command(self, msg):
         """`/flight/command`：只做门控与排队，不直接写串口。
