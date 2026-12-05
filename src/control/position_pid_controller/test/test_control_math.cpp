@@ -53,15 +53,6 @@ TEST(ControlMath, BodyCommandRejectsInvalidNumber)
     std::invalid_argument);
 }
 
-TEST(ControlMath, YawMinimumAndMaximumKeepDirection)
-{
-  EXPECT_DOUBLE_EQ(ppc::apply_yaw_rate_limits(0.02, 0.4, 0.10, 0.80), 0.10);
-  EXPECT_DOUBLE_EQ(ppc::apply_yaw_rate_limits(0.0, -0.4, 0.10, 0.80), -0.10);
-  // 即使很小的原始输出受微分噪声影响而反向，最小速度仍按 yaw 误差方向输出。
-  EXPECT_DOUBLE_EQ(ppc::apply_yaw_rate_limits(-0.02, 0.4, 0.10, 0.80), 0.10);
-  EXPECT_DOUBLE_EQ(ppc::apply_yaw_rate_limits(2.0, 0.4, 0.10, 0.80), 0.80);
-}
-
 TEST(ControlMath, YawWrapUsesShortestDirectionAcrossPi)
 {
   constexpr double pi = 3.14159265358979323846;
@@ -87,5 +78,67 @@ TEST(ControlMath, InvalidSpeedLimitsThrow)
 {
   EXPECT_THROW(
     ppc::apply_planar_speed_limits(0.0, 0.0, 1.0, 0.0, 0.8, 0.1),
+    std::invalid_argument);
+}
+
+TEST(ControlMath, AccelLimitPassesThroughSmallChange)
+{
+  const auto command = ppc::apply_planar_accel_limit(
+    0.10, 0.20, 0.15, 0.20, 1.0, 0.10);
+  EXPECT_NEAR(command.x, 0.15, 1.0e-12);
+  EXPECT_NEAR(command.y, 0.20, 1.0e-12);
+}
+
+TEST(ControlMath, AccelLimitClampsStraightAcceleration)
+{
+  // dv=1 m/s 但一个周期最多只允许 0.5*0.2=0.1 m/s。
+  const auto command = ppc::apply_planar_accel_limit(
+    0.0, 0.0, 1.0, 0.0, 0.5, 0.2);
+  EXPECT_NEAR(command.x, 0.1, 1.0e-12);
+  EXPECT_NEAR(command.y, 0.0, 1.0e-12);
+}
+
+TEST(ControlMath, AccelLimitClampsDiagonalByVectorMagnitude)
+{
+  // dv=(3,4) 模长 5，缩放系数 0.5/5=0.1 => (0.3,0.4)。
+  const auto command = ppc::apply_planar_accel_limit(
+    0.0, 0.0, 3.0, 4.0, 0.5, 1.0);
+  EXPECT_NEAR(command.x, 0.3, 1.0e-12);
+  EXPECT_NEAR(command.y, 0.4, 1.0e-12);
+  EXPECT_NEAR(std::hypot(command.x, command.y), 0.5, 1.0e-12);
+}
+
+TEST(ControlMath, AccelLimitRampsTowardsZeroWhenBraking)
+{
+  const auto command = ppc::apply_planar_accel_limit(
+    0.30, 0.40, 0.0, 0.0, 0.35, 0.05);
+  // 原模长 0.5，本周期只允许减少 0.0175。
+  EXPECT_NEAR(std::hypot(command.x, command.y), 0.4825, 1.0e-12);
+  EXPECT_LT(command.x, 0.30);
+  EXPECT_LT(command.y, 0.40);
+}
+
+TEST(ControlMath, AccelLimitExactBoundaryAdoptsTarget)
+{
+  // dv 恰好等于 max_accel*dt 时不需要缩放。
+  const auto command = ppc::apply_planar_accel_limit(
+    0.0, 0.0, 0.1, 0.0, 0.5, 0.2);
+  EXPECT_DOUBLE_EQ(command.x, 0.1);
+  EXPECT_DOUBLE_EQ(command.y, 0.0);
+}
+
+TEST(ControlMath, AccelLimitRejectsInvalidArguments)
+{
+  EXPECT_THROW(
+    ppc::apply_planar_accel_limit(NAN, 0.0, 0.1, 0.0, 0.5, 0.1),
+    std::invalid_argument);
+  EXPECT_THROW(
+    ppc::apply_planar_accel_limit(0.0, 0.0, INFINITY, 0.0, 0.5, 0.1),
+    std::invalid_argument);
+  EXPECT_THROW(
+    ppc::apply_planar_accel_limit(0.0, 0.0, 0.1, 0.0, 0.0, 0.1),
+    std::invalid_argument);
+  EXPECT_THROW(
+    ppc::apply_planar_accel_limit(0.0, 0.0, 0.1, 0.0, 0.5, 0.0),
     std::invalid_argument);
 }

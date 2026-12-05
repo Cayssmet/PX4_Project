@@ -10,7 +10,7 @@ namespace position_pid_controller
 
 constexpr double kSmallNumber = 1.0e-9;
 
-/// 将任意角度归一化到 [-pi, pi]，用于计算 yaw 的最短转向误差。
+/// 将任意角度归一化到 [-pi, pi]。
 inline double wrap_angle(double angle)
 {
   if (!std::isfinite(angle)) {
@@ -28,8 +28,8 @@ struct PlanarCommand
 /**
  * @brief 将机体系平面速度旋转到 map 坐标系。
  *
- * 机体系采用 ROS 约定：x 向前、y 向左。PID 仍以 map frame 发布，后续
- * flight_controller_bridge 会做逆旋转，因此飞控最终收到的仍是原始机体系速度。
+ * 机体系采用 ROS 约定：x 向前、y 向左。PID 以 map frame 发布，后续
+ * px4_offboard 会做逆旋转，因此飞控最终收到的仍是原始机体系速度。
  */
 inline PlanarCommand body_command_to_map(
   double forward, double left, double current_yaw)
@@ -108,28 +108,48 @@ inline PlanarCommand apply_planar_speed_limits(
 }
 
 /**
- * @brief 对 yaw PID 输出实施最小角速度和最大角速度限制。
+ * @brief 对平面速度做加速度斜坡限幅。
+ *
+ * 2D 雷达 SLAM 对机体的急加速非常敏感：水平加速度会让机架前倾，雷达扫描面
+ * 随之一并倾斜，容易把地面特征误配成水平位移。这里限制每个控制周期内速度
+ * 矢量模长的最大变化量 max_accel * dt，转弯与起停都按同一矢量比例缩放。
+ *
+ * @param prev_x 上一周期实际发布的 map 系 vx。
+ * @param prev_y 上一周期实际发布的 map 系 vy。
+ * @param target_x 本周期 PID 期望的 map 系 vx。
+ * @param target_y 本周期 PID 期望的 map 系 vy。
+ * @param max_accel 平面加速度上限，单位 m/s^2，必须大于 0。
+ * @param dt_sec 距上一控制周期的秒数，必须大于 0。
  */
-inline double apply_yaw_rate_limits(
-  double raw_yaw_rate, double yaw_error,
-  double min_yaw_rate, double max_yaw_rate)
+inline PlanarCommand apply_planar_accel_limit(
+  double prev_x, double prev_y,
+  double target_x, double target_y,
+  double max_accel, double dt_sec)
 {
-  validate_speed_limits(min_yaw_rate, max_yaw_rate);
-  if (!std::isfinite(raw_yaw_rate) || !std::isfinite(yaw_error)) {
-    throw std::invalid_argument("yaw 角速度和误差必须是有限数值");
+  if (!std::isfinite(prev_x) || !std::isfinite(prev_y) ||
+    !std::isfinite(target_x) || !std::isfinite(target_y))
+  {
+    throw std::invalid_argument("上一周期速度与目标速度必须是有限数值");
+  }
+  if (!std::isfinite(max_accel) || max_accel <= 0.0) {
+    throw std::invalid_argument("max_accel 必须是大于 0 的有限数值");
+  }
+  if (!std::isfinite(dt_sec) || dt_sec <= 0.0) {
+    throw std::invalid_argument("dt_sec 必须是大于 0 的有限数值");
   }
 
-  double command = raw_yaw_rate;
-  if (std::abs(command) < min_yaw_rate) {
-    // 小输出统一采用最短 yaw 误差方向，避免微分噪声把最小角速度推向反方向。
-    if (std::abs(yaw_error) > kSmallNumber) {
-      command = std::copysign(min_yaw_rate, yaw_error);
-    } else {
-      command = 0.0;
-    }
+  const double dv_x = target_x - prev_x;
+  const double dv_y = target_y - prev_y;
+  const double dv = std::hypot(dv_x, dv_y);
+  const double max_dv = max_accel * dt_sec;
+
+  // 变化量在允许范围内，直接采用目标速度；等于阈值时也无需缩放。
+  if (!(dv > max_dv)) {
+    return {target_x, target_y};
   }
 
-  return std::clamp(command, -max_yaw_rate, max_yaw_rate);
+  const double scale = max_dv / dv;
+  return {prev_x + dv_x * scale, prev_y + dv_y * scale};
 }
 
 /**

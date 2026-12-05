@@ -2,8 +2,8 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>position_pid_controller</name>
-  <version>1.2.0</version>
-  <description>支持地图固定目标与视觉相对位移双模式的无人机平面 PID 控制器。</description>
+  <version>2.0.0</version>
+  <description>v4 统一水平 PID：地图航点 + K230 视觉双模统一输出 /pid/cmd_vel，带平面加速度斜坡与失效立即零速保护。</description>
 
   <maintainer email="ljz@example.com">ljz</maintainer>
   <license>Apache-2.0</license>
@@ -14,12 +14,14 @@
   <depend>rclcpp</depend>
   <depend>std_msgs</depend>
   <depend>tf2</depend>
+  <depend>uav_interfaces</depend>
 
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>launch_testing</test_depend>
   <test_depend>launch_testing_ament_cmake</test_depend>
   <test_depend>python3-pytest</test_depend>
   <test_depend>rclpy</test_depend>

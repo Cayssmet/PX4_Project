@@ -1,0 +1,68 @@
+# competition_g / offboard_test_node v0.2.0
+# 自动 Offboard 实飞验证参数。默认 auto_start=false，防止上电误飞。
+offboard_test_node:
+  ros__parameters:
+    # ================================================================
+    # 验证模式
+    # ================================================================
+    # hover：原地起飞 -> 悬停 hover_sec -> 降落
+    # line ：原点稳停 -> (line_dist_m, 0) -> 原点 -> 降落
+    # box  ：原点稳停 -> (d,0) -> (d,d) -> (0,d) -> (0,0) -> 降落
+    test_mode: "hover"
+
+    # 相对起飞点的目标高度（m）。PX4 在 Offboard 定高环内平滑爬升。
+    takeoff_alt_m: 1.2
+
+    # hover 模式到高后的悬停时间（s）。
+    hover_sec: 10.0
+
+    # line 模式单程距离（m）。
+    line_dist_m: 0.6
+
+    # box 模式边长（m）。
+    box_size_m: 0.8
+
+    # line/box 每个航点到达后的稳停时间（s）；hover 模式不使用该值。
+    dwell_sec: 3.0
+
+    # 距起飞点的水平电子围栏半径（m）。超限立即 CMD_LAND。
+    geofence_radius_m: 2.0
+
+    # ================================================================
+    # 启动方式（默认必须人工触发，防误飞）
+    # ================================================================
+    # true：门控就绪后倒计时 start_delay_s 自动启动；实飞首次必须保持 false。
+    auto_start: false
+    start_delay_s: 3.0
+
+    # ================================================================
+    # 启动序列与到达判定
+    # ================================================================
+    # PREARM 预热时长（s）。期间持续给 PID 输出起飞点目标。
+    prearm_sec: 1.5
+    # 等待 in_offboard / armed 的超时（s），超时停流回退 ABORTED。
+    offboard_timeout_s: 5.0
+    arm_timeout_s: 5.0
+    # 起飞高度容差（m）与持续稳定时间（s）。
+    alt_tol_m: 0.15
+    alt_hold_s: 1.0
+    # 航点水平到达容差（m），/pid/target_reached=true 亦可提前进入稳停。
+    wp_tol_m: 0.15
+    # 落地确认：landed && !airborne 连续保持该时长（s）后才 CMD_DISARM。
+    land_confirm_s: 1.0
+
+    # ================================================================
+    # 空中异常安全降落
+    # ================================================================
+    # TAKEOFF / WAYPOINT 单阶段超时（s），超时立即 CMD_LAND。
+    takeoff_timeout_s: 15.0
+    waypoint_timeout_s: 20.0
+    # communication_ok 或 ev_healthy 连续丢失超过该时长（s）立即 CMD_LAND。
+    # 小于该值的短暂抖动不会误触。
+    health_loss_timeout_s: 1.0
+
+    # ================================================================
+    # 坐标系
+    # ================================================================
+    # 必须与 map_coordinate_node / position_pid_controller 的 map_frame 一致。
+    map_frame: "odom"

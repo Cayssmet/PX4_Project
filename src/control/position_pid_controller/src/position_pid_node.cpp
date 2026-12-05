@@ -8,28 +8,29 @@
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
-#include "geometry_msgs/msg/vector3_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/bool.hpp"
-#include "std_msgs/msg/string.hpp"
-#include "std_msgs/msg/u_int8.hpp"
 #include "tf2/LinearMath/Matrix3x3.h"
 #include "tf2/LinearMath/Quaternion.h"
 
 #include "position_pid_controller/control_math.hpp"
 #include "position_pid_controller/pid_axis.hpp"
+#include "uav_interfaces/msg/vision_state.hpp"
 
 namespace position_pid_controller
 {
 
 /**
- * @brief 无人机平面双模式 PID。
+ * @brief v4 统一水平 PID：地图航点模式 + K230 视觉模式。
  *
- * 全局模式：跟踪 map 坐标系固定目标；可配置是否控制 yaw。
- * 视觉模式：跟踪相机给出的 base_link 相对位移，只控制前后、左右，yaw_rate 固定为 0。
+ * 两种模式共用同一套 `/pid/cmd_vel` 输出通道，只产生 map 坐标系下的
+ * linear.x / linear.y：
+ *   - 地图模式：跟踪 `/pid/target_pose` 给出的 map 固定点；
+ *   - 视觉模式：把 `/k230/fire_state` 的机体系偏差经当前 yaw 旋转到 map 系。
  *
- * /pid/cmd_vel 始终用 map frame 发布，以兼容现有 flight_controller_bridge。视觉模式
- * 会先把机体系速度旋转到 map，桥接层再将其逆旋转回机体系后发给飞控。
+ * 高度由 px4_offboard 的 `altitude_mode=position_z` 负责，航向由 `hold_yaw_rad`
+ * 锁死，因此本节点 linear.z 与 angular.z 恒为 0.0。任何输入失效都会立即
+ * 输出零速度并令 control_valid=false，绝不回退到另一模式继续飞。
  */
 class PositionPidNode : public rclcpp::Node
 {
@@ -37,95 +38,60 @@ public:
   PositionPidNode()
   : Node("position_pid_controller")
   {
-    map_frame_ = declare_parameter<std::string>("map_frame", "map");
-    body_frame_ = declare_parameter<std::string>("body_frame", "base_link");
+    map_frame_ = declare_parameter<std::string>("map_frame", "odom");
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 20.0);
     pose_timeout_ms_ = declare_parameter<int>("pose_timeout_ms", 500);
     valid_timeout_ms_ = declare_parameter<int>("valid_timeout_ms", 500);
     vision_timeout_ms_ = declare_parameter<int>("vision_timeout_ms", 500);
     print_status_ = declare_parameter<bool>("print_status", true);
-    enable_global_yaw_control_ =
-      declare_parameter<bool>("enable_global_yaw_control", true);
 
     target_x_ = declare_parameter<double>("target_x", 0.0);
     target_y_ = declare_parameter<double>("target_y", 0.0);
-    target_yaw_ = wrap_angle(declare_parameter<double>("target_yaw", 0.0));
 
     const double derivative_filter_alpha =
       declare_parameter<double>("derivative_filter_alpha", 0.8);
 
-    const double x_kp = declare_parameter<double>("x_kp", 0.5);
-    const double x_ki = declare_parameter<double>("x_ki", 0.01);
-    const double x_kd = declare_parameter<double>("x_kd", 0.1);
-    const double x_integral_limit = declare_parameter<double>("x_integral_limit", 1.0);
-    const double x_output_limit = declare_parameter<double>("x_output_limit", 1.0);
+    const double x_kp = declare_parameter<double>("x_kp", 0.55);
+    const double x_ki = declare_parameter<double>("x_ki", 0.0);
+    const double x_kd = declare_parameter<double>("x_kd", 0.12);
+    const double x_integral_limit = declare_parameter<double>("x_integral_limit", 0.5);
+    const double x_output_limit = declare_parameter<double>("x_output_limit", 0.50);
 
-    const double y_kp = declare_parameter<double>("y_kp", 0.5);
-    const double y_ki = declare_parameter<double>("y_ki", 0.01);
-    const double y_kd = declare_parameter<double>("y_kd", 0.1);
-    const double y_integral_limit = declare_parameter<double>("y_integral_limit", 1.0);
-    const double y_output_limit = declare_parameter<double>("y_output_limit", 1.0);
+    const double y_kp = declare_parameter<double>("y_kp", 0.55);
+    const double y_ki = declare_parameter<double>("y_ki", 0.0);
+    const double y_kd = declare_parameter<double>("y_kd", 0.12);
+    const double y_integral_limit = declare_parameter<double>("y_integral_limit", 0.5);
+    const double y_output_limit = declare_parameter<double>("y_output_limit", 0.50);
 
-    const double yaw_kp = declare_parameter<double>("yaw_kp", 1.0);
-    const double yaw_ki = declare_parameter<double>("yaw_ki", 0.01);
-    const double yaw_kd = declare_parameter<double>("yaw_kd", 0.1);
-    const double yaw_integral_limit =
-      declare_parameter<double>("yaw_integral_limit", 1.0);
-    const double yaw_output_limit = declare_parameter<double>("yaw_output_limit", 0.5);
-
-    min_xy_speed_ = declare_parameter<double>("min_xy_speed", 0.08);
-    max_xy_speed_ = declare_parameter<double>("max_xy_speed", 0.25);
-    right_shift_max_xy_speed_ =
-      declare_parameter<double>("right_shift_max_xy_speed", 0.19);
-    forward_chase_max_xy_speed_ =
-      declare_parameter<double>("forward_chase_max_xy_speed", 0.23);
-    task2_max_xy_speed_ = declare_parameter<double>("task2_max_xy_speed", 0.28);
-    task2_right_shift_max_xy_speed_ =
-      declare_parameter<double>("task2_right_shift_max_xy_speed", 0.23);
-    task2_forward_chase_max_xy_speed_ =
-      declare_parameter<double>("task2_forward_chase_max_xy_speed", 0.25);
-    min_yaw_rate_ = declare_parameter<double>("min_yaw_rate", 0.10);
-    max_yaw_rate_ = declare_parameter<double>("max_yaw_rate", 0.50);
+    min_xy_speed_ = declare_parameter<double>("min_xy_speed", 0.0);
+    max_xy_speed_ = declare_parameter<double>("max_xy_speed", 0.35);
+    max_xy_accel_ = declare_parameter<double>("max_xy_accel", 0.35);
 
     const double position_enter_tolerance =
-      declare_parameter<double>("position_enter_tolerance", 0.10);
+      declare_parameter<double>("position_enter_tolerance", 0.08);
     const double position_exit_tolerance =
-      declare_parameter<double>("position_exit_tolerance", 0.15);
-    const double takeoff_hover_x_enter_tolerance =
-      declare_parameter<double>("takeoff_hover_x_enter_tolerance", 0.30);
-    const double takeoff_hover_x_exit_tolerance =
-      declare_parameter<double>("takeoff_hover_x_exit_tolerance", 0.35);
-    const double takeoff_hover_y_enter_tolerance =
-      declare_parameter<double>("takeoff_hover_y_enter_tolerance", 0.10);
-    const double takeoff_hover_y_exit_tolerance =
-      declare_parameter<double>("takeoff_hover_y_exit_tolerance", 0.15);
-    const double yaw_enter_tolerance =
-      declare_parameter<double>("yaw_enter_tolerance", 0.10);
-    const double yaw_exit_tolerance =
-      declare_parameter<double>("yaw_exit_tolerance", 0.15);
+      declare_parameter<double>("position_exit_tolerance", 0.12);
 
     const double vision_forward_kp =
-      declare_parameter<double>("vision_forward_kp", 0.8);
+      declare_parameter<double>("vision_forward_kp", 0.70);
     const double vision_forward_ki =
       declare_parameter<double>("vision_forward_ki", 0.0);
     const double vision_forward_kd =
       declare_parameter<double>("vision_forward_kd", 0.05);
     const double vision_left_kp =
-      declare_parameter<double>("vision_left_kp", 0.8);
+      declare_parameter<double>("vision_left_kp", 0.70);
     const double vision_left_ki =
       declare_parameter<double>("vision_left_ki", 0.0);
     const double vision_left_kd =
       declare_parameter<double>("vision_left_kd", 0.05);
     const double vision_integral_limit =
-      declare_parameter<double>("vision_integral_limit", 0.5);
+      declare_parameter<double>("vision_integral_limit", 0.3);
     const double vision_axis_output_limit =
-      declare_parameter<double>("vision_axis_output_limit", 0.5);
+      declare_parameter<double>("vision_axis_output_limit", 0.30);
     const double vision_derivative_filter_alpha =
       declare_parameter<double>("vision_derivative_filter_alpha", 0.8);
-    vision_min_xy_speed_ =
-      declare_parameter<double>("vision_min_xy_speed", 0.05);
-    vision_max_xy_speed_ =
-      declare_parameter<double>("vision_max_xy_speed", 0.20);
+    vision_min_xy_speed_ = declare_parameter<double>("vision_min_xy_speed", 0.0);
+    vision_max_xy_speed_ = declare_parameter<double>("vision_max_xy_speed", 0.20);
     const double vision_enter_tolerance =
       declare_parameter<double>("vision_enter_tolerance", 0.05);
     const double vision_exit_tolerance =
@@ -139,9 +105,6 @@ public:
     y_pid_ = std::make_unique<PidAxis>(
       y_kp, y_ki, y_kd, y_integral_limit, y_output_limit,
       derivative_filter_alpha);
-    yaw_pid_ = std::make_unique<PidAxis>(
-      yaw_kp, yaw_ki, yaw_kd, yaw_integral_limit, yaw_output_limit,
-      derivative_filter_alpha);
     vision_forward_pid_ = std::make_unique<PidAxis>(
       vision_forward_kp, vision_forward_ki, vision_forward_kd,
       vision_integral_limit, vision_axis_output_limit,
@@ -153,12 +116,6 @@ public:
 
     position_hold_ = std::make_unique<HysteresisHold>(
       position_enter_tolerance, position_exit_tolerance);
-    takeoff_hover_x_hold_ = std::make_unique<HysteresisHold>(
-      takeoff_hover_x_enter_tolerance, takeoff_hover_x_exit_tolerance);
-    takeoff_hover_y_hold_ = std::make_unique<HysteresisHold>(
-      takeoff_hover_y_enter_tolerance, takeoff_hover_y_exit_tolerance);
-    yaw_hold_ = std::make_unique<HysteresisHold>(
-      yaw_enter_tolerance, yaw_exit_tolerance);
     vision_position_hold_ = std::make_unique<HysteresisHold>(
       vision_enter_tolerance, vision_exit_tolerance);
 
@@ -181,24 +138,12 @@ public:
     target_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
       "/pid/target_pose", reliable_qos,
       std::bind(&PositionPidNode::target_callback, this, std::placeholders::_1));
-    phase_subscription_ = create_subscription<std_msgs::msg::String>(
-      "/competition/phase", reliable_qos,
-      std::bind(&PositionPidNode::phase_callback, this, std::placeholders::_1));
-    active_task_mode_subscription_ = create_subscription<std_msgs::msg::UInt8>(
-      "/competition/active_task_mode", reliable_qos,
-      [this](const std_msgs::msg::UInt8::SharedPtr message) {
-        active_task_mode_ = message->data;
-      });
-    vision_request_subscription_ = create_subscription<std_msgs::msg::Bool>(
-      "/competition/vision_assist_requested", reliable_qos,
-      std::bind(&PositionPidNode::vision_request_callback, this, std::placeholders::_1));
-    vision_valid_subscription_ = create_subscription<std_msgs::msg::Bool>(
-      "/vision/target_valid", reliable_qos,
-      std::bind(&PositionPidNode::vision_valid_callback, this, std::placeholders::_1));
-    vision_error_subscription_ =
-      create_subscription<geometry_msgs::msg::Vector3Stamped>(
-      "/vision/relative_error", reliable_qos,
-      std::bind(&PositionPidNode::vision_error_callback, this, std::placeholders::_1));
+    visual_mode_subscription_ = create_subscription<std_msgs::msg::Bool>(
+      "/pid/visual_mode", reliable_qos,
+      std::bind(&PositionPidNode::visual_mode_callback, this, std::placeholders::_1));
+    vision_state_subscription_ = create_subscription<uav_interfaces::msg::VisionState>(
+      "/k230/fire_state", reliable_qos,
+      std::bind(&PositionPidNode::vision_state_callback, this, std::placeholders::_1));
 
     const auto timer_period = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::duration<double>(1.0 / control_rate_hz_));
@@ -207,25 +152,20 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "双模式 PID 已启动：全局目标=(%.3f, %.3f, %.3f rad)，全局yaw控制=%s，"
-      "视觉坐标=%s，频率=%.1f Hz；task1全局/右移/前追="
-      "%.2f/%.2f/%.2f，task2=%.2f/%.2f/%.2f m/s",
-      target_x_, target_y_, target_yaw_,
-      enable_global_yaw_control_ ? "启用" : "禁用",
-      body_frame_.c_str(), control_rate_hz_, max_xy_speed_,
-      right_shift_max_xy_speed_, forward_chase_max_xy_speed_,
-      task2_max_xy_speed_, task2_right_shift_max_xy_speed_,
-      task2_forward_chase_max_xy_speed_);
-    RCLCPP_WARN(
+      "v2.0.0 统一水平 PID 已启动：map_frame=%s，频率=%.1f Hz，初始目标=(%.3f, %.3f) m",
+      map_frame_.c_str(), control_rate_hz_, target_x_, target_y_);
+    RCLCPP_INFO(
       get_logger(),
-      "视觉接口约定：relative_error.x 向前为正、y 向左为正、单位米；视觉模式 yaw_rate=0。");
+      "地图模式 max=%.2f m/s + %.2f m/s^2；视觉模式 max=%.2f m/s + %.2f m/s^2；"
+      "angular.z 恒为 0（航向由 px4_offboard hold_yaw_rad 锁定）",
+      max_xy_speed_, max_xy_accel_, vision_max_xy_speed_, max_xy_accel_);
   }
 
 private:
   void validate_node_parameters() const
   {
-    if (map_frame_.empty() || body_frame_.empty()) {
-      throw std::invalid_argument("map_frame 和 body_frame 不能为空");
+    if (map_frame_.empty()) {
+      throw std::invalid_argument("map_frame 不能为空");
     }
     if (!std::isfinite(control_rate_hz_) || control_rate_hz_ <= 0.0) {
       throw std::invalid_argument("control_rate_hz 必须大于 0");
@@ -233,29 +173,14 @@ private:
     if (pose_timeout_ms_ <= 0 || valid_timeout_ms_ <= 0 || vision_timeout_ms_ <= 0) {
       throw std::invalid_argument("所有输入超时参数必须大于 0");
     }
-    if (!std::isfinite(target_x_) || !std::isfinite(target_y_) ||
-      !std::isfinite(target_yaw_))
-    {
+    if (!std::isfinite(target_x_) || !std::isfinite(target_y_)) {
       throw std::invalid_argument("YAML 初始目标必须是有限数值");
     }
     validate_speed_limits(min_xy_speed_, max_xy_speed_);
-    validate_speed_limits(min_xy_speed_, right_shift_max_xy_speed_);
-    validate_speed_limits(min_xy_speed_, forward_chase_max_xy_speed_);
-    validate_speed_limits(min_xy_speed_, task2_max_xy_speed_);
-    validate_speed_limits(min_xy_speed_, task2_right_shift_max_xy_speed_);
-    validate_speed_limits(min_xy_speed_, task2_forward_chase_max_xy_speed_);
-    if (right_shift_max_xy_speed_ > max_xy_speed_ ||
-      forward_chase_max_xy_speed_ > max_xy_speed_)
-    {
-      throw std::invalid_argument("右移和前追速度上限不能超过全局平面速度上限");
-    }
-    if (task2_right_shift_max_xy_speed_ > task2_max_xy_speed_ ||
-      task2_forward_chase_max_xy_speed_ > task2_max_xy_speed_)
-    {
-      throw std::invalid_argument("task2右移和前追速度上限不能超过task2全局平面速度上限");
-    }
-    validate_speed_limits(min_yaw_rate_, max_yaw_rate_);
     validate_speed_limits(vision_min_xy_speed_, vision_max_xy_speed_);
+    if (!std::isfinite(max_xy_accel_) || max_xy_accel_ <= 0.0) {
+      throw std::invalid_argument("max_xy_accel 必须是大于 0 的有限数值");
+    }
   }
 
   static bool quaternion_to_yaw(
@@ -297,12 +222,13 @@ private:
     const auto & position = message->pose.position;
     double yaw = 0.0;
     if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
+      !std::isfinite(position.z) ||
       !quaternion_to_yaw(message->pose.orientation, yaw))
     {
       has_pose_ = false;
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000,
-        "拒绝当前位姿：x/y 或姿态四元数非法");
+        "拒绝当前位姿：x/y/z 或姿态四元数非法");
       return;
     }
 
@@ -331,75 +257,55 @@ private:
     }
 
     const auto & position = message->pose.position;
-    double yaw = 0.0;
-    if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
-      !quaternion_to_yaw(message->pose.orientation, yaw))
-    {
-      RCLCPP_WARN(get_logger(), "拒绝目标：x/y 或姿态四元数非法");
+    if (!std::isfinite(position.x) || !std::isfinite(position.y)) {
+      RCLCPP_WARN(get_logger(), "拒绝目标：x/y 不是有限数值");
+      return;
+    }
+
+    // 目标四元数不参与控制：航向由 px4_offboard 的 hold_yaw_rad 锁定，
+    // 因此这里既不校验也不读取 orientation。
+    const double delta = std::hypot(position.x - target_x_, position.y - target_y_);
+    if (delta <= kSmallNumber) {
       return;
     }
 
     target_x_ = position.x;
     target_y_ = position.y;
-    target_yaw_ = wrap_angle(yaw);
-    reset_controller_state();
+    // 新航点要清掉积分/微分历史，但保留上一周期发布速度，让加速度斜坡
+    // 从当前速度平滑过渡，避免换点瞬间速度跳变。视觉模式下地图目标不参与
+    // 控制，不能因为收到航点而清掉正在工作的视觉 PID 状态。
+    if (!visual_mode_selected_) {
+      reset_controller_state();
+    }
     RCLCPP_INFO(
-      get_logger(), "收到全局目标：x=%.3f m, y=%.3f m, yaw=%.3f rad",
-      target_x_, target_y_, target_yaw_);
+      get_logger(), "收到地图目标：x=%.3f m, y=%.3f m", target_x_, target_y_);
   }
 
-  void phase_callback(const std_msgs::msg::String::SharedPtr message)
+  void visual_mode_callback(const std_msgs::msg::Bool::SharedPtr message)
   {
-    if (mission_phase_ == message->data) {
+    const bool requested = message->data;
+    if (has_visual_mode_message_ && requested == visual_mode_selected_) {
       return;
     }
-    mission_phase_ = message->data;
+    has_visual_mode_message_ = true;
+    visual_mode_selected_ = requested;
     reset_controller_state();
-    RCLCPP_INFO(get_logger(), "PID收到任务阶段：%s", mission_phase_.c_str());
+    reset_output_speed();
+    RCLCPP_INFO(
+      get_logger(), "PID 已切换到%s模式",
+      visual_mode_selected_ ? "K230 视觉" : "地图航点");
   }
 
-  void vision_request_callback(const std_msgs::msg::Bool::SharedPtr message)
+  void vision_state_callback(
+    const uav_interfaces::msg::VisionState::SharedPtr message)
   {
-    const bool changed =
-      !has_vision_request_message_ || vision_assist_requested_ != message->data;
-    vision_assist_requested_ = message->data;
-    has_vision_request_message_ = true;
-    if (changed) {
-      RCLCPP_INFO(
-        get_logger(), "视觉相对控制请求变为 %s",
-        vision_assist_requested_ ? "true" : "false");
-    }
-  }
-
-  void vision_valid_callback(const std_msgs::msg::Bool::SharedPtr message)
-  {
-    vision_target_valid_ = message->data;
-    has_vision_valid_message_ = true;
-  }
-
-  void vision_error_callback(
-    const geometry_msgs::msg::Vector3Stamped::SharedPtr message)
-  {
-    if (message->header.frame_id != body_frame_) {
-      has_vision_error_ = false;
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000,
-        "拒绝视觉相对位移：frame_id 应为 '%s'，实际为 '%s'",
-        body_frame_.c_str(), message->header.frame_id.c_str());
-      return;
-    }
-    if (!std::isfinite(message->vector.x) || !std::isfinite(message->vector.y)) {
-      has_vision_error_ = false;
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000, "拒绝视觉相对位移：x/y 不是有限数值");
-      return;
-    }
-
-    vision_error_forward_ = message->vector.x;
-    vision_error_left_ = message->vector.y;
-    // 用本机接收时间判断新鲜度，不要求相机节点与本机时钟严格同步。
-    vision_error_received_time_ = now();
-    has_vision_error_ = true;
+    vision_online_ = message->online;
+    vision_found_ = message->found;
+    vision_off_x_ = message->off_x_m;
+    vision_off_y_ = message->off_y_m;
+    // 用本机接收时间判断新鲜度，不要求 K230/桥接节点与本机时钟严格同步。
+    vision_state_received_time_ = now();
+    has_vision_state_ = true;
   }
 
   static bool invalid_age(
@@ -435,19 +341,22 @@ private:
     return "";
   }
 
-  std::string visual_invalid_reason(const rclcpp::Time & current_time) const
+  std::string vision_invalid_reason(const rclcpp::Time & current_time) const
   {
-    if (!has_vision_valid_message_) {
-      return "尚未收到 /vision/target_valid";
+    if (!has_vision_state_) {
+      return "尚未收到 /k230/fire_state";
     }
-    if (!vision_target_valid_) {
-      return "视觉节点报告 target_valid=false";
+    if (!vision_online_) {
+      return "K230 视觉链路 online=false";
     }
-    if (!has_vision_error_) {
-      return "尚未收到合法的 /vision/relative_error";
+    if (!vision_found_) {
+      return "K230 未找到火源 found=false";
     }
-    if (invalid_age(current_time, vision_error_received_time_, vision_timeout_ms_)) {
-      return "视觉相对位移已经超时";
+    if (!std::isfinite(vision_off_x_) || !std::isfinite(vision_off_y_)) {
+      return "K230 偏差 off_x_m/off_y_m 非有限值";
+    }
+    if (invalid_age(current_time, vision_state_received_time_, vision_timeout_ms_)) {
+      return "K230 视觉状态已经超时";
     }
     return "";
   }
@@ -460,7 +369,6 @@ private:
     if (has_last_control_time_) {
       dt_sec = (current_time - last_control_time_).seconds();
       if (!std::isfinite(dt_sec) || dt_sec <= 0.0 || dt_sec > maximum_dt) {
-        reset_controller_state();
         RCLCPP_WARN_THROTTLE(
           get_logger(), *get_clock(), 2000,
           "控制计时异常（dt=%.6f s），本周期输出零速度", dt_sec);
@@ -472,34 +380,12 @@ private:
     return true;
   }
 
-  void run_global_control(const rclcpp::Time & current_time, double dt_sec)
+  void run_map_control(const rclcpp::Time & current_time, double dt_sec)
   {
     const double error_x = target_x_ - current_x_;
     const double error_y = target_y_ - current_y_;
     const double position_error = std::hypot(error_x, error_y);
-    const double yaw_error = wrap_angle(target_yaw_ - current_yaw_);
-
-    const bool takeoff_hover = mission_phase_ == "TAKEOFF_HOVER";
-    bool x_holding = false;
-    bool y_holding = false;
-    bool position_holding = false;
-    if (takeoff_hover) {
-      position_hold_->reset();
-      x_holding = takeoff_hover_x_hold_->update(std::abs(error_x));
-      y_holding = takeoff_hover_y_hold_->update(std::abs(error_y));
-      position_holding = x_holding && y_holding;
-    } else {
-      takeoff_hover_x_hold_->reset();
-      takeoff_hover_y_hold_->reset();
-      position_holding = position_hold_->update(position_error);
-    }
-    bool yaw_holding = true;
-    if (enable_global_yaw_control_) {
-      yaw_holding = yaw_hold_->update(std::abs(yaw_error));
-    } else {
-      yaw_pid_->reset();
-      yaw_hold_->reset();
-    }
+    const bool position_holding = position_hold_->update(position_error);
 
     double command_x = 0.0;
     double command_y = 0.0;
@@ -507,73 +393,36 @@ private:
       x_pid_->reset();
       y_pid_->reset();
     } else {
-      double raw_x = 0.0;
-      double raw_y = 0.0;
-      if (!takeoff_hover || !x_holding) {
-        raw_x = x_pid_->update_error(error_x, dt_sec);
-      } else {
-        x_pid_->reset();
-      }
-      if (!takeoff_hover || !y_holding) {
-        raw_y = y_pid_->update_error(error_y, dt_sec);
-      } else {
-        y_pid_->reset();
-      }
-      const double phase_max_xy_speed = active_global_max_xy_speed();
+      const double raw_x = x_pid_->update_error(error_x, dt_sec);
+      const double raw_y = y_pid_->update_error(error_y, dt_sec);
       const PlanarCommand limited = apply_planar_speed_limits(
-        raw_x, raw_y, error_x, error_y, min_xy_speed_, phase_max_xy_speed);
+        raw_x, raw_y, error_x, error_y, min_xy_speed_, max_xy_speed_);
       command_x = limited.x;
       command_y = limited.y;
-      if (takeoff_hover && x_holding) {
-        command_x = 0.0;
-      }
-      if (takeoff_hover && y_holding) {
-        command_y = 0.0;
-      }
     }
 
-    double command_yaw_rate = 0.0;
-    if (enable_global_yaw_control_) {
-      if (yaw_holding) {
-        yaw_pid_->reset();
-      } else {
-        const double raw_yaw_rate = yaw_pid_->update_error(yaw_error, dt_sec);
-        command_yaw_rate = apply_yaw_rate_limits(
-          raw_yaw_rate, yaw_error, min_yaw_rate_, max_yaw_rate_);
-      }
-    }
+    // 无论加速还是保持/刹停都走同一斜坡限幅：2D 雷达对机体急加速倾角敏感。
+    const PlanarCommand ramped = apply_planar_accel_limit(
+      last_cmd_x_, last_cmd_y_, command_x, command_y, max_xy_accel_, dt_sec);
+    last_cmd_x_ = ramped.x;
+    last_cmd_y_ = ramped.y;
 
-    const bool target_reached = position_holding && yaw_holding;
     publish_output(
-      current_time, command_x, command_y, command_yaw_rate,
-      true, target_reached, false);
+      current_time, ramped.x, ramped.y,
+      true, position_holding, false);
 
     if (print_status_) {
       RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 1000,
-        "[全局] 位置误差=%.3f m (x=%.3f, y=%.3f), yaw误差=%.3f rad；map速度=(%.3f, %.3f), "
-        "yaw_rate=%.3f；到达=%s",
-        position_error, error_x, error_y, yaw_error, command_x, command_y, command_yaw_rate,
-        target_reached ? "true" : "false");
+        "[地图] 位置误差=%.3f m (x=%.3f, y=%.3f)；map速度=(%.3f, %.3f)；到达=%s",
+        position_error, error_x, error_y, ramped.x, ramped.y,
+        position_holding ? "true" : "false");
     }
-  }
-
-  double active_global_max_xy_speed() const
-  {
-    const bool task2_active = active_task_mode_ == 2U;
-    if (mission_phase_ == "RIGHT_SHIFT") {
-      return task2_active ? task2_right_shift_max_xy_speed_ : right_shift_max_xy_speed_;
-    }
-    if (mission_phase_ == "FORWARD_CHASE") {
-      return task2_active ? task2_forward_chase_max_xy_speed_ : forward_chase_max_xy_speed_;
-    }
-    return task2_active ? task2_max_xy_speed_ : max_xy_speed_;
   }
 
   void run_visual_control(const rclcpp::Time & current_time, double dt_sec)
   {
-    const double position_error =
-      std::hypot(vision_error_forward_, vision_error_left_);
+    const double position_error = std::hypot(vision_off_x_, vision_off_y_);
     const bool position_holding = vision_position_hold_->update(position_error);
 
     double command_forward = 0.0;
@@ -583,12 +432,12 @@ private:
       vision_left_pid_->reset();
     } else {
       const double raw_forward =
-        vision_forward_pid_->update_error(vision_error_forward_, dt_sec);
+        vision_forward_pid_->update_error(vision_off_x_, dt_sec);
       const double raw_left =
-        vision_left_pid_->update_error(vision_error_left_, dt_sec);
+        vision_left_pid_->update_error(vision_off_y_, dt_sec);
       const PlanarCommand limited = apply_planar_speed_limits(
         raw_forward, raw_left,
-        vision_error_forward_, vision_error_left_,
+        vision_off_x_, vision_off_y_,
         vision_min_xy_speed_, vision_max_xy_speed_);
       command_forward = limited.x;
       command_left = limited.y;
@@ -596,20 +445,22 @@ private:
 
     const PlanarCommand map_command =
       body_command_to_map(command_forward, command_left, current_yaw_);
+    const PlanarCommand ramped = apply_planar_accel_limit(
+      last_cmd_x_, last_cmd_y_,
+      map_command.x, map_command.y, max_xy_accel_, dt_sec);
+    last_cmd_x_ = ramped.x;
+    last_cmd_y_ = ramped.y;
 
-    // 视觉阶段不改变机头方向。飞控的定点模式负责保持当前 yaw。
-    constexpr double command_yaw_rate = 0.0;
+    // 视觉阶段不改变机头方向，angular.z 恒为 0。
     publish_output(
-      current_time, map_command.x, map_command.y, command_yaw_rate,
+      current_time, ramped.x, ramped.y,
       true, position_holding, true);
 
     if (print_status_) {
       RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 1000,
-        "[视觉] 相对误差：前=%.3f m, 左=%.3f m；机体系速度=(%.3f, %.3f)；"
-        "yaw_rate=0；对准=%s",
-        vision_error_forward_, vision_error_left_,
-        command_forward, command_left,
+        "[视觉] 机体系偏差：前=%.3f m, 左=%.3f m；map速度=(%.3f, %.3f)；对准=%s",
+        vision_off_x_, vision_off_y_, ramped.x, ramped.y,
         position_holding ? "true" : "false");
     }
   }
@@ -617,45 +468,47 @@ private:
   void control_timer_callback()
   {
     const rclcpp::Time current_time = now();
-    const bool visual_requested =
-      has_vision_request_message_ && vision_assist_requested_;
+    try {
+      std::string reason = common_invalid_reason(current_time);
+      if (reason.empty() && visual_mode_selected_) {
+        reason = vision_invalid_reason(current_time);
+      }
+      if (!reason.empty()) {
+        // 视觉模式失效时绝不回退到旧地图航点；两种模式一律立即零速。
+        publish_invalid(current_time, reason);
+        return;
+      }
 
-    if (visual_requested != visual_mode_selected_) {
-      visual_mode_selected_ = visual_requested;
-      reset_controller_state();
-      RCLCPP_INFO(
-        get_logger(), "PID 已切换到%s模式",
-        visual_mode_selected_ ? "视觉相对位移" : "地图固定目标");
-    }
+      double dt_sec = 0.0;
+      if (!update_control_dt(current_time, dt_sec)) {
+        publish_invalid(current_time, "控制周期计时异常");
+        return;
+      }
 
-    std::string reason = common_invalid_reason(current_time);
-    if (reason.empty() && visual_requested) {
-      reason = visual_invalid_reason(current_time);
+      if (visual_mode_selected_) {
+        run_visual_control(current_time, dt_sec);
+      } else {
+        run_map_control(current_time, dt_sec);
+      }
+    } catch (const std::exception & error) {
+      // 即使 PID/迟滞计算抛出异常，也必须落回零速而不是让 spin 终止。
+      publish_invalid(current_time, std::string("控制计算异常：") + error.what());
     }
-    if (!reason.empty()) {
-      reset_controller_state();
-      publish_output(current_time, 0.0, 0.0, 0.0, false, false, false);
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000, "控制无效并输出零速度：%s", reason.c_str());
-      return;
-    }
+  }
 
-    double dt_sec = 0.0;
-    if (!update_control_dt(current_time, dt_sec)) {
-      publish_output(current_time, 0.0, 0.0, 0.0, false, false, false);
-      return;
-    }
-
-    if (visual_requested) {
-      run_visual_control(current_time, dt_sec);
-    } else {
-      run_global_control(current_time, dt_sec);
-    }
+  /// 失效保护：立即输出零速度，并丢弃加速度斜坡的历史速度。
+  void publish_invalid(const rclcpp::Time & stamp, const std::string & reason)
+  {
+    reset_controller_state();
+    reset_output_speed();
+    publish_output(stamp, 0.0, 0.0, false, false, false);
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000, "控制无效并立即输出零速度：%s", reason.c_str());
   }
 
   void publish_output(
     const rclcpp::Time & stamp,
-    double velocity_x, double velocity_y, double yaw_rate,
+    double velocity_x, double velocity_y,
     bool control_valid, bool target_reached, bool visual_control_active)
   {
     geometry_msgs::msg::TwistStamped command;
@@ -663,7 +516,10 @@ private:
     command.header.frame_id = map_frame_;
     command.twist.linear.x = velocity_x;
     command.twist.linear.y = velocity_y;
-    command.twist.angular.z = yaw_rate;
+    command.twist.linear.z = 0.0;
+    command.twist.angular.x = 0.0;
+    command.twist.angular.y = 0.0;
+    command.twist.angular.z = 0.0;
     cmd_vel_publisher_->publish(command);
 
     std_msgs::msg::Bool valid_message;
@@ -683,41 +539,32 @@ private:
   {
     x_pid_->reset();
     y_pid_->reset();
-    yaw_pid_->reset();
     vision_forward_pid_->reset();
     vision_left_pid_->reset();
     position_hold_->reset();
-    takeoff_hover_x_hold_->reset();
-    takeoff_hover_y_hold_->reset();
-    yaw_hold_->reset();
     vision_position_hold_->reset();
     has_last_control_time_ = false;
   }
 
+  void reset_output_speed()
+  {
+    last_cmd_x_ = 0.0;
+    last_cmd_y_ = 0.0;
+  }
+
   std::string map_frame_;
-  std::string body_frame_;
   double control_rate_hz_{20.0};
   int pose_timeout_ms_{500};
   int valid_timeout_ms_{500};
   int vision_timeout_ms_{500};
   bool print_status_{true};
-  bool enable_global_yaw_control_{true};
-  std::string mission_phase_{"WAIT_START"};
-  std::uint8_t active_task_mode_{0U};
 
   double target_x_{0.0};
   double target_y_{0.0};
-  double target_yaw_{0.0};
-  double min_xy_speed_{0.08};
-  double max_xy_speed_{0.25};
-  double right_shift_max_xy_speed_{0.19};
-  double forward_chase_max_xy_speed_{0.23};
-  double task2_max_xy_speed_{0.28};
-  double task2_right_shift_max_xy_speed_{0.23};
-  double task2_forward_chase_max_xy_speed_{0.25};
-  double min_yaw_rate_{0.10};
-  double max_yaw_rate_{0.50};
-  double vision_min_xy_speed_{0.05};
+  double min_xy_speed_{0.0};
+  double max_xy_speed_{0.35};
+  double max_xy_accel_{0.35};
+  double vision_min_xy_speed_{0.0};
   double vision_max_xy_speed_{0.20};
 
   double current_x_{0.0};
@@ -730,26 +577,23 @@ private:
   rclcpp::Time current_pose_stamp_{0, 0, RCL_ROS_TIME};
   rclcpp::Time pose_valid_received_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time last_control_time_{0, 0, RCL_ROS_TIME};
+  double last_cmd_x_{0.0};
+  double last_cmd_y_{0.0};
 
-  bool has_vision_request_message_{false};
-  bool vision_assist_requested_{false};
+  bool has_visual_mode_message_{false};
   bool visual_mode_selected_{false};
-  bool has_vision_valid_message_{false};
-  bool vision_target_valid_{false};
-  bool has_vision_error_{false};
-  double vision_error_forward_{0.0};
-  double vision_error_left_{0.0};
-  rclcpp::Time vision_error_received_time_{0, 0, RCL_ROS_TIME};
+  bool has_vision_state_{false};
+  bool vision_online_{false};
+  bool vision_found_{false};
+  double vision_off_x_{0.0};
+  double vision_off_y_{0.0};
+  rclcpp::Time vision_state_received_time_{0, 0, RCL_ROS_TIME};
 
   std::unique_ptr<PidAxis> x_pid_;
   std::unique_ptr<PidAxis> y_pid_;
-  std::unique_ptr<PidAxis> yaw_pid_;
   std::unique_ptr<PidAxis> vision_forward_pid_;
   std::unique_ptr<PidAxis> vision_left_pid_;
   std::unique_ptr<HysteresisHold> position_hold_;
-  std::unique_ptr<HysteresisHold> takeoff_hover_x_hold_;
-  std::unique_ptr<HysteresisHold> takeoff_hover_y_hold_;
-  std::unique_ptr<HysteresisHold> yaw_hold_;
   std::unique_ptr<HysteresisHold> vision_position_hold_;
 
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_vel_publisher_;
@@ -759,12 +603,9 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_subscription_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr pose_valid_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr target_subscription_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr phase_subscription_;
-  rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr active_task_mode_subscription_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr vision_request_subscription_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr vision_valid_subscription_;
-  rclcpp::Subscription<geometry_msgs::msg::Vector3Stamped>::SharedPtr
-    vision_error_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr visual_mode_subscription_;
+  rclcpp::Subscription<uav_interfaces::msg::VisionState>::SharedPtr
+    vision_state_subscription_;
   rclcpp::TimerBase::SharedPtr control_timer_;
 };
 
@@ -773,7 +614,15 @@ private:
 int main(int argc, char * argv[])
 {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<position_pid_controller::PositionPidNode>());
+  try {
+    rclcpp::spin(std::make_shared<position_pid_controller::PositionPidNode>());
+  } catch (const std::exception & error) {
+    RCLCPP_FATAL(
+      rclcpp::get_logger("position_pid_controller"),
+      "节点启动或运行失败：%s", error.what());
+    rclcpp::shutdown();
+    return 1;
+  }
   rclcpp::shutdown();
   return 0;
 }

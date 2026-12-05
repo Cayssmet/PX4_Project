@@ -2,24 +2,31 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>competition_g</name>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <description>
-    2023 电赛 G 题《空地协同智能消防》任务层。
-    负责：蛇形巡逻航线生成、任务状态机（起飞/巡逻/发现火情/接近确认/投放/返航降落）、
-    火源坐标上报给小车。不直接产控制量，只发设定点给位置环。
+    2023 电赛 G 题《空地协同智能消防》任务层（v0.2.0）。
+    当前提供自动 Offboard 实飞验证节点 offboard_test_node：
+    hover / line / box 三种渐进式模式，串联 map_coordinate_node ->
+    position_pid_controller -> px4_offboard，带启动硬门控、人工接管熔断、
+    电子围栏与空中异常安全降落。不直接产生控制量，只发设定点与飞控命令。
   </description>
 
   <maintainer email="ljz@example.com">ljz</maintainer>
   <license>Apache-2.0</license>
 
-  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_python</buildtool_depend>
 
-  <depend>rclcpp</depend>
-  <depend>std_msgs</depend>
-  <depend>geometry_msgs</depend>
-  <depend>uav_interfaces</depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>uav_interfaces</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
 
   <export>
-    <build_type>ament_cmake</build_type>
+    <build_type>ament_python</build_type>
   </export>
 </package>

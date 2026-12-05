@@ -1,4 +1,4 @@
-"""启动 x/y/yaw 位置 PID 控制器，并默认加载包内中文参数文件。"""
+"""启动 v4 统一水平 PID，并默认加载包内参数文件。"""
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription

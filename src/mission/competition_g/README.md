@@ -1,57 +1,151 @@
-# competition_g —— 2023 电赛 G 题任务层
+# competition_g v0.2.0 —— 自动 Offboard 实飞验证
 
-## 赛题硬指标（已从题目 PDF 核实）
+本包当前交付 **`offboard_test_node`**：按渐进式步骤自动完成
+`起飞 → 悬停/航点 → 降落 → 上锁`，用于在正式任务层（选项 1/2/5）之前
+先验证整条链路：
 
-- 巡防区 **48dm × 40dm**（4.8 m × 4.0 m），左下角为原点 (0, 0)，右上角 (48, 40)，单位 dm。
-- 判覆盖单位是 **8dm × 8dm 粗线框**，激光笔扫到框内任意一点即算该框被覆盖 ⇒ 共 **6 × 5 = 30 格**。
-- 巡逻高度 **18dm**（1.8 m）。
-- 发生火情时：先接近到水平距离 **≤5dm** 确认并亮 LED 示警 → 飞到火源正上方降到 **10dm** → 悬停 **3 s** → 抛洒灭火包（落点在以火源为圆心 **半径 3dm** 圆内）。
-- 通信：巡逻期间**每秒 1 次**把无人机坐标发给消防车（1 Hz）。
-- 发挥部分限时 **360 s**。
-
-## 蛇形巡逻航线（v0.1.0 的规划结论）
-
-取 **y = 4, 12, 20, 28, 36 dm** 五条横线（每条都穿过对应那一行 8dm 格子的中线）：
-
-```
-(0,4) -> (48,4) -> (48,12) -> (0,12) -> (0,20) -> (48,20) -> (48,28) -> (0,28) -> (0,36) -> (48,36)
+```text
+lslidar -> cartographer -> map_coordinate_node -> position_pid_controller
+        -> px4_offboard(MAVLink) -> PX4
 ```
 
-- 总航程 **5 × 48 + 4 × 8 = 272 dm = 27.2 m**
-- 0.6 m/s 约 55 s，0.8 m/s 约 44 s，1.0 m/s 约 37 s
-- 纵向容差 **±4dm（±40cm）**，对 SLAM 漂移很宽容
+任务层只发 `/flight/command` 与 `/pid/target_pose`，不直接产生控制量；
+水平速度由 `position_pid_controller` 闭环，高度走 `altitude_mode=position_z`，
+航向由 `hold_yaw_rad` 全程锁死。
 
-## 任务状态机（计划）
+## 三种验证模式
 
-```
-IDLE -> TAKEOFF(18dm) -> PATROL(蛇形) -> [发现火情] -> APPROACH(≤5dm 确认 + LED)
-     -> OVERHEAD(火源正上方) -> DESCEND(10dm) -> HOVER(3s) -> DROP(投包)
-     -> REPORT(把火源坐标发给小车) -> RESUME(回到航线断点) -> ... -> RTL -> LAND
-```
-
-关键点：
-- **从航线脱离到火源上方这一段由 K230 视觉导航完成**（`k230_bridge` 提供偏差与状态位），
-  本包只负责「什么时候进入视觉阶段、什么时候退出、退出后回到哪个航点」。
-- 火源坐标必须换算成**场地坐标（dm）**再发给小车，不能直接转发 SLAM 坐标。
-
-## 依赖的输入话题（计划）
-
-| 话题 | 类型 | 来源 |
+| 模式 | 轨迹 | 用途 |
 |---|---|---|
-| `/map/current_pose` | `geometry_msgs/PoseStamped` | `map_coordinate_provider` |
-| `/map/current_pose_valid` | `std_msgs/Bool` | `map_coordinate_provider` |
-| `/k230/target` | 待定 | `k230_bridge` |
-| `/flight/status` | `uav_interfaces/FlightStatus` | 飞控适配层 |
+| `hover`（CarCommand 3） | 原点起飞 1.2 m → 悬停 10 s → 降落 | 验证起飞、定高、降落链路 |
+| `line` | 原点稳停 3 s → 前进 0.6 m → 原点 | 验证水平 PID 与航点切换 |
+| `box`（CarCommand 4） | 原点 → (0.8,0) → (0.8,0.8) → (0,0.8) → 原点 | 验证双向水平跟踪 |
 
-## 输出话题（计划）
+所有航点都是**相对启动瞬间锁存的起飞点**偏移。
 
-| 话题 | 类型 | 去向 |
+## 安全设计
+
+1. **启动硬门控**：仅当
+   `communication_ok && ev_healthy && height_valid && landed && !armed &&
+   !manual_override_latched && pose_valid` 全真才允许启动；否则打印缺失项并拒绝。
+2. **PREARM 只发一次** `CMD_PREARM_STREAM(target_altitude_m=takeoff_alt_m)`，
+   避免反复重置 `px4_offboard` 的接管观察沿。
+3. **启动序列**：PREARM 1.5 s → `CMD_SET_OFFBOARD` → 等 `in_offboard`（5 s）
+   → `CMD_ARM` → 等 `armed`（5 s）→ 爬升到 `takeoff_alt_m ± 0.15 m` 并稳定
+   1 s → 航点。
+4. **人工接管永久熔断**：PREARM 之后的任意运行态，`manual_override_latched=true`
+   或 TAKEOFF/WAYPOINT 期间 `in_offboard=false`，立即 `ABORTED`，从此不再输出
+   任何 `/flight/command`，绝不反抢。
+5. **空中异常安全降落**：电子围栏（默认 2.0 m）、单阶段超时（起飞 15 s /
+   每个航点 20 s）、`communication_ok` 或 `ev_healthy` 连续丢失 >1.0 s，
+   立即 `CMD_LAND`；<1 s 的抖动不会误触。节点自身还会在 `/flight/status`
+   或位姿话题超过 0.5 s 未更新时按链路失效处理，避免用僵死的旧快照继续飞。
+6. **落地才上锁**：只有 `landed && !airborne` 连续 1.0 s 后才发 `CMD_DISARM`。
+7. 默认 `auto_start=false`、launch 默认 `enable_uplink=false`，双重防误飞。
+
+## 构建
+
+```bash
+cd ~/ros2_ws
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-select competition_g
+source ~/ros2_ws/install/setup.bash
+```
+
+## 拆桨地面测试（必须先做）
+
+1. **拆桨**，飞机放平，飞控、雷达、树莓派上电；确认 `/dev/flight_controller`
+   与雷达 udev 名可用。
+2. 终端 A 启动全链路（默认不上行，只验证话题与时序）：
+
+   ```bash
+   ros2 launch competition_g offboard_test.launch.py
+   ```
+
+   检查 t=8 s 后 `offboard_test_node` 已上线、日志模式与起飞点正确。
+3. 终端 B 观察状态（不启动）：
+
+   ```bash
+   ros2 topic echo /mission/status
+   ros2 topic echo /flight/status
+   ros2 topic echo /pid/cmd_vel
+   ```
+
+4. 终端 C 手动触发一次，验证状态机与命令输出：
+
+   ```bash
+   ros2 topic pub --once /offboard_test/start std_msgs/msg/Bool "{data: true}"
+   ```
+
+   默认 `enable_uplink=false` 时 `px4_offboard` 会拒绝命令，状态机应在
+   5 s 后 `ABORTED` 并输出 `CMD_STOP_STREAM`——这是预期的安全行为。
+5. 地面验证上行时，重新启动并显式打开：
+
+   ```bash
+   ros2 launch competition_g offboard_test.launch.py \
+       enable_uplink:=true test_mode:=hover auto_start:=false
+   ```
+
+   再次触发 `/offboard_test/start`。拆桨状态下电机会转动，务必确认机体
+   固定、周围无人，并随时准备遥控器接管（接管后节点永久熔断）。
+6. 逐项确认：`/flight/command` 的 `CMD_PREARM_STREAM` 只出现一次、
+   `CMD_ARM` 在 `in_offboard` 后、`CMD_DISARM` 仅在落地确认后。
+7. 若需要自动倒计时，才使用 `auto_start:=true`；首次实飞不要开启。
+
+## 实飞步骤
+
+1. 场地清空，GPS/EV 定位正常，遥控器握在飞手手中，确认 `COM_RC_OVERRIDE=3`。
+2. 选择**开阔、无风**时段，先 `hover`，再 `line`，最后 `box`，不要跳级。
+3. 启动：
+
+   ```bash
+   ros2 launch competition_g offboard_test.launch.py \
+       enable_uplink:=true test_mode:=hover takeoff_alt_m:=1.2 \
+       auto_start:=false hold_yaw_rad:=0.0
+   ```
+
+4. 确认 `/flight/status` 中 `communication_ok=true`、`ev_healthy=true`、
+   `height_valid=true`、`landed=true`、`armed=false`、`pose_valid=true`。
+5. 人工触发：
+
+   ```bash
+   ros2 topic pub --once /offboard_test/start std_msgs/msg/Bool "{data: true}"
+   ```
+
+6. 观察起飞、悬停、`CMD_LAND`、落地、`CMD_DISARM` 全流程。
+7. 任何异常立即用遥控器接管；节点检测到 `manual_override_latched` 后会永久
+   熔断，不会反抢。降落后重启节点并 `CMD_RESET_OVERRIDE` 才能再次测试。
+8. 小车触发时，`CarCommand.mission_id=3` 映射 `hover`，`4` 映射 `box`；
+   其它 id 会被忽略。
+
+## 话题
+
+| 方向 | 话题 | 类型 |
 |---|---|---|
-| `/mission/target_waypoint` | `geometry_msgs/PoseStamped` | 位置环 PID |
-| `/mission/status` | `uav_interfaces/MissionStatus` | 地面站 / 记录 |
-| `/mission/fire_report` | 待定 | `pos_link`（发给小车；先在 `pos_link` 帧里加 `0x02` 火源类型） |
+| 订阅 | `/flight/status` | `uav_interfaces/FlightStatus` |
+| 订阅 | `/map/current_pose` | `geometry_msgs/PoseStamped` |
+| 订阅 | `/map/current_pose_valid` | `std_msgs/Bool` |
+| 订阅 | `/pid/target_reached` | `std_msgs/Bool` |
+| 订阅 | `/offboard_test/start` | `std_msgs/Bool` |
+| 订阅 | `/car/mission_cmd` | `uav_interfaces/CarCommand` |
+| 发布 | `/flight/command` | `uav_interfaces/FlightCommand` |
+| 发布 | `/pid/target_pose` | `geometry_msgs/PoseStamped`（`odom`） |
+| 发布 | `/pid/visual_mode` | `std_msgs/Bool`（恒 `false`） |
+| 发布 | `/mission/status` | `uav_interfaces/MissionStatus` |
 
-## 状态
+参数全部在 `config/offboard_test.yaml`，含注释。关键项：
+`test_mode`、`takeoff_alt_m`、`hover_sec`、`line_dist_m`、`box_size_m`、
+`dwell_sec`、`geofence_radius_m`、`auto_start`、`start_delay_s`、各超时。
 
-- v0.1.0：**只有目录骨架**，没有节点代码。
-- 下一步：先把航线生成与状态机写成纯逻辑（可单元测试、不依赖 ROS），再接话题。
+## 单测
+
+纯逻辑状态机不依赖 ROS，可在本机运行：
+
+```bash
+python3 -m pytest test/test_offboard_test_logic.py -q
+python3 -m py_compile competition_g/*.py launch/*.py test/*.py
+```
+
+覆盖 33 个用例：门控逐项拒绝、三种模式闭环、起飞点锁存、PREARM 唯一性
+（含首拍延迟）、人工接管与 Offboard 掉线熔断、电子围栏、起飞/航点超时、
+EV 抖动与持续丢失（含跨航点连续性）、落地确认后才上锁、CarCommand 映射等。

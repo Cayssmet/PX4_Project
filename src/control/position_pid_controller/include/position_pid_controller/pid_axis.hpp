@@ -12,7 +12,8 @@ namespace position_pid_controller
  * @brief 单个轴的 PID 计算器。
  *
  * 该类不依赖 ROS 2，只处理数值计算，因此可以被单元测试直接验证。
- * x、y、yaw 三个方向各自拥有一个实例，彼此的积分和微分状态互不影响。
+ * 地图 x/y 与视觉前/左四个方向各自拥有一个实例，彼此的积分和微分状态
+ * 互不影响；本包不再包含任何 yaw 轴。
  */
 class PidAxis
 {
