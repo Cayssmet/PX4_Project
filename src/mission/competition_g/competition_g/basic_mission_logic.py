@@ -177,6 +177,7 @@ class BasicMissionStateMachine:
         x_cols_m: tuple[float, ...] = (0.55, 1.20, 2.00, 2.80, 3.60, 4.25),
         y_min_m: float = 0.55,
         y_max_m: float = 3.35,
+        return_safe_y_m: float = 0.0,
         fence_x_min_m: float = 0.05,
         fence_x_max_m: float = 4.55,
         fence_y_min_m: float = 0.05,
@@ -227,6 +228,9 @@ class BasicMissionStateMachine:
         self.y_max_m = _require_finite(y_max_m, "y_max_m")
         if self.y_min_m >= self.y_max_m:
             raise ValueError("y_min_m 必须小于 y_max_m")
+        self.return_safe_y_m = _require_non_negative(
+            return_safe_y_m, "return_safe_y_m"
+        )
         if not x_cols_m:
             raise ValueError("x_cols_m 不能为空")
         self.x_cols_m = tuple(_require_finite(v, "x_cols_m") for v in x_cols_m)
@@ -794,6 +798,17 @@ class BasicMissionStateMachine:
                             _clamp(field_y, self._fs_y_min, self._fs_y_max),
                         )
                     )
+            if self.return_safe_y_m > 0.0 and waypoints:
+                safe_y = self.home_field_y_m + (
+                    self.return_safe_y_m - self.home_field_y_m
+                ) * self.field_scale
+                safe_y = _clamp(safe_y, self._fs_y_min, self._fs_y_max)
+                last_x = waypoints[-1][0]
+                home_x = _clamp(
+                    self.home_field_x_m, self._fs_x_min, self._fs_x_max
+                )
+                waypoints.append((last_x, safe_y))
+                waypoints.append((home_x, safe_y))
             return waypoints
 
         for row_index, y_base in enumerate(self.y_rows_m):

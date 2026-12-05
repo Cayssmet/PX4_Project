@@ -59,8 +59,8 @@ TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.linear_search_window = 
 -- 比赛飞行全程保持固定机头；默认约20度的搜索窗口曾把一帧误匹配成约14度旋转。
 TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.angular_search_window = math.rad(3.)
 TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.translation_delta_cost_weight = 10.   -- 平移变化代价权重
-TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.rotation_delta_cost_weight = 10.      -- 强约束不合理的瞬时旋转
-TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 100.  -- 细匹配同样优先保持连续航向
+TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.rotation_delta_cost_weight = 1.       -- 松绑过度旋转惩罚，让雷达紧咬四周直墙消慢漂
+TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 30.    -- 低于原100，消除100s累计+7度顺时针地图慢漂
 
 -- 位姿图优化配置
 POSE_GRAPH.optimization_problem.huber_scale = 1e2  -- Huber损失函数尺度参数

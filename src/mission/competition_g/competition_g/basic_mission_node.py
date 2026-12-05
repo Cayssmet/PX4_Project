@@ -85,6 +85,7 @@ class BasicMissionNode(Node):
         )
         self.declare_parameter("y_min_m", 0.55)
         self.declare_parameter("y_max_m", 3.35)
+        self.declare_parameter("return_safe_y_m", 0.0)
         self.declare_parameter("fence_x_min_m", 0.05)
         self.declare_parameter("fence_x_max_m", 4.55)
         self.declare_parameter("fence_y_min_m", 0.05)
@@ -138,6 +139,7 @@ class BasicMissionNode(Node):
             ),
             y_min_m=float(self._param("y_min_m")),
             y_max_m=float(self._param("y_max_m")),
+            return_safe_y_m=float(self._param("return_safe_y_m")),
             fence_x_min_m=float(self._param("fence_x_min_m")),
             fence_x_max_m=float(self._param("fence_x_max_m")),
             fence_y_min_m=float(self._param("fence_y_min_m")),

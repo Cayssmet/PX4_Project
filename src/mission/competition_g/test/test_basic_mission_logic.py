@@ -424,6 +424,24 @@ def test_snake_y_first_scaled_and_validation():
         new_logic(patrol_axis="y_first", y_min_m=3.0, y_max_m=2.0)
 
 
+def test_snake_y_first_safe_center_return():
+    logic = new_logic(
+        patrol_axis="y_first",
+        home_field_x_m=0.50,
+        home_field_y_m=0.50,
+        x_cols_m=(0.55, 1.20, 2.00, 2.80, 3.60, 4.35),
+        y_min_m=0.70,
+        y_max_m=3.55,
+        return_safe_y_m=1.50,
+    )
+    assert logic.total_waypoints == 14
+    assert logic.patrol_waypoints_field[-3:] == (
+        (4.35, 0.70),
+        (4.35, 1.50),
+        (0.50, 1.50),
+    )
+
+
 def test_snake_waypoint_order_full_size():
     logic = new_logic()
     expected = [
