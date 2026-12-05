@@ -258,6 +258,7 @@ class Px4Node(Node):
         poll_interval = {} if self._use_message_interval else self._poll_interval
         next_due = {mid: 0.0 for mid in poll_interval}
         next_hb = 0.0
+        next_interval_check = 0.0
         ser = None
         just_opened = False
         warned = False
@@ -296,7 +297,11 @@ class Px4Node(Node):
                 if just_opened:
                     if self._use_message_interval:
                         self._configure_message_intervals(ser, enc)
+                        next_interval_check = now + 2.0
                     just_opened = False
+                elif self._use_message_interval and now >= next_interval_check:
+                    self._check_and_repair_intervals(ser, enc, now)
+                    next_interval_check = now + 2.0
                 # 先发命令（切模式/解锁/降落），再发本拍设定点
                 self._drain_pending_commands(ser, enc)
                 for msgid, interval in poll_interval.items():
@@ -401,28 +406,61 @@ class Px4Node(Node):
             else:
                 self.get_logger().warn(f"未知待发命令 {item!r}，已丢弃")
 
-    def _configure_message_intervals(self, ser, enc):
-        """串口打开后发一次 SET_MESSAGE_INTERVAL(511)，让飞控自己按频率发流。
+    def _configure_message_intervals(self, ser, enc, only_msgids=None):
+        """发送 SET_MESSAGE_INTERVAL(511)，让飞控按固定频率推送所需流。
 
         115200 只有约 11.5 KB/s，必须把 HIGHRES_IMU 关掉；否则 EXTVISION 模式
         默认的 unlimited 高频 IMU 会把线撑爆。TIMESYNC 固定 10 Hz（100000 us），
         周期必须与 PX4 的 `configure_stream_local("TIMESYNC", 10.0f)` 一致或更慢。
+        ★ 每条 511 间隔 30 ms，防止 6 条连发打满飞控 4 槽命令队列导致丢包。
         """
         plan = []
         for msgid, interval_s in self._poll_interval.items():
             if interval_s > 0.0:
-                plan.append((msgid, int(round(interval_s * 1_000_000.0))))
-        plan.append((mc.MSG_TIMESYNC, 100000))      # 10 Hz
-        plan.append((mc.MSG_HIGHRES_IMU, -1))       # 关闭，防撑爆 115200
+                if only_msgids is None or msgid in only_msgids:
+                    plan.append((msgid, int(round(interval_s * 1_000_000.0))))
+        if only_msgids is None or mc.MSG_LOCAL_POSITION_NED in only_msgids:
+            plan.append((mc.MSG_TIMESYNC, 100000))      # 10 Hz
+            plan.append((mc.MSG_HIGHRES_IMU, -1))       # 关闭，防撑爆 115200
 
-        for msgid, interval_us in plan:
+        if not plan:
+            return
+        for idx, (msgid, interval_us) in enumerate(plan):
+            if idx > 0:
+                time.sleep(0.03)
             self._write(ser, enc.set_message_interval(msgid, interval_us))
+        tag = "补发" if only_msgids is not None else "已配置"
         self.get_logger().info(
-            "SET_MESSAGE_INTERVAL(511) 已配置："
+            f"SET_MESSAGE_INTERVAL(511) {tag}："
             + ", ".join(
                 "{}={}".format(mc.msg_name(mid), "off" if ius < 0 else "{}us".format(ius))
                 for mid, ius in plan)
-            + "；已停止 512 高频轮询")
+            + ("；已停止 512 高频轮询" if only_msgids is None else ""))
+
+    def _check_and_repair_intervals(self, ser, enc, now: float):
+        """若飞控心跳在线但某路 511 流长期未到（冷启动丢包或飞控重启），自动补发。"""
+        with self._lock:
+            if not self._hb_fresh_locked(now):
+                return
+            ts_map = {
+                mc.MSG_LOCAL_POSITION_NED: self._lpn_t,
+                mc.MSG_ATTITUDE: self._att_t,
+                mc.MSG_EXTENDED_SYS_STATE: self._ext_t,
+                mc.MSG_ESTIMATOR_STATUS: self._est_t,
+            }
+        missing = set()
+        for msgid, interval_s in self._poll_interval.items():
+            if interval_s <= 0.0 or msgid not in ts_map:
+                continue
+            last_t = ts_map[msgid]
+            max_age = max(2.0, 4.0 * interval_s)
+            if last_t <= 0.0 or (now - last_t) > max_age:
+                missing.add(msgid)
+        if missing:
+            self.get_logger().warning(
+                "检测到 511 下行流缺失，自动重配："
+                + ", ".join(mc.msg_name(m) for m in sorted(missing)))
+            self._configure_message_intervals(ser, enc, only_msgids=missing)
 
     # ------------------------------------------------------------------
     # 上行发送
