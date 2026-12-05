@@ -1,5 +1,7 @@
 # D_UAV_ESP32_POS_LINK_v1.0 —— 树莓派 → ESP32-S3 坐标下行链路
 
+> **⚠️ 历史归档（2026-12-05）**：本文档为早期单向 `0x01` + ESP32-S3 原型设计，**已被 [`CAR_RPI_PROTOCOL_v4.md`](./CAR_RPI_PROTOCOL_v4.md) 正式替代**（现行小车为 ESP32-P4 + ESP32-C6 双向 12B 协议，`pos_link` v2.0.0 已实机通关）。新开发请一律以 `CAR_RPI_PROTOCOL_v4.md` 为准。
+
 | 项 | 值 |
 |---|---|
 | 协议版本 | v1.0（2026-11，方向：树莓派 → ESP32） |
