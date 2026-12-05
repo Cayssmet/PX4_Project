@@ -39,6 +39,25 @@ class FieldBoundsConfig:
     enforce: bool = True
 
 
+def apply_field_origin(
+    x_m: float,
+    y_m: float,
+    origin_x_m: float = 0.35,
+    origin_y_m: float = 0.35,
+    origin_yaw_rad: float = 0.0,
+) -> Tuple[float, float]:
+    """把局部定位坐标 (map/odom, m) 按起飞点刚体偏置换算为场地坐标 (m)。
+
+    默认起飞点在 7×7 dm 黑色起降块中心 (0.35, 0.35) m、航向 0 rad；
+    仅做纯数学换算，NaN/Inf 与场地越界仍交由 `convert_and_validate_xy()` 统一拦截。
+    """
+    cos_y = math.cos(origin_yaw_rad)
+    sin_y = math.sin(origin_yaw_rad)
+    fx = origin_x_m + x_m * cos_y - y_m * sin_y
+    fy = origin_y_m + x_m * sin_y + y_m * cos_y
+    return fx, fy
+
+
 def _clamp_int16(value: int) -> Tuple[int, bool]:
     if value < INT16_MIN:
         return INT16_MIN, True

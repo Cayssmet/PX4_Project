@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import threading
 import time
@@ -33,6 +34,7 @@ from pos_link.protocol_logic import (
     CarCommandFilter,
     FieldBoundsConfig,
     FireBurstTracker,
+    apply_field_origin,
     convert_and_validate_xy,
 )
 
@@ -306,3 +308,25 @@ def test_tcp_loopback_bidirectional():
     assert frames[1] == RawFrame(TYPE_FIRE_POS, 8, 10, 20)
     assert frames[2].msg_type == TYPE_UAV_STATE
     assert decode_uav_state(frames[2].p1, frames[2].p2) == (3, 2, 0x91)
+
+
+def test_apply_field_origin_default_offset():
+    """默认零偏航：odom 原点 (0, 0) 对应起降块 H 中心 (0.35, 0.35) m。"""
+    fx, fy = apply_field_origin(0.0, 0.0)
+    assert math.isclose(fx, 0.35, abs_tol=1e-9)
+    assert math.isclose(fy, 0.35, abs_tol=1e-9)
+
+    fx2, fy2 = apply_field_origin(1.0, 0.5, 0.35, 0.35, 0.0)
+    xy, reason, clamped = convert_and_validate_xy(
+        fx2, fy2, "m", FieldBoundsConfig()
+    )
+    assert reason is None
+    assert not clamped
+    assert xy == (135, 85)
+
+
+def test_apply_field_origin_rotation_90deg():
+    """带 +90° 刚体旋转：(1, 0) 旋转到 (0, 1) 再叠加偏置。"""
+    fx, fy = apply_field_origin(1.0, 0.0, 0.35, 0.35, math.pi / 2.0)
+    assert math.isclose(fx, 0.35, abs_tol=1e-9)
+    assert math.isclose(fy, 1.35, abs_tol=1e-9)

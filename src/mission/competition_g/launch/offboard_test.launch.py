@@ -21,9 +21,11 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, TimerAction
-from launch.substitutions import LaunchConfiguration
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
@@ -41,6 +43,7 @@ def generate_launch_description():
     auto_start = LaunchConfiguration("auto_start")
     hold_yaw_rad = LaunchConfiguration("hold_yaw_rad")
     control_mode = LaunchConfiguration("control_mode")
+    enable_pos_link = LaunchConfiguration("enable_pos_link")
 
     declare_args = [
         DeclareLaunchArgument(
@@ -79,6 +82,11 @@ def generate_launch_description():
             "control_mode",
             default_value="position",
             description="px4_offboard 控制模式：position（PX4 原生位置环，推荐）/ velocity",
+        ),
+        DeclareLaunchArgument(
+            "enable_pos_link",
+            default_value="false",
+            description="可选旁路：是否顺带拉起 pos_link 与小车通信（默认 false，不影响原起飞流程）",
         ),
     ]
 
@@ -195,6 +203,20 @@ def generate_launch_description():
         ],
     )
 
+    pos_link_node = Node(
+        package="pos_link",
+        executable="bridge",
+        name="pos_link_bridge",
+        output="screen",
+        emulate_tty=True,
+        condition=IfCondition(enable_pos_link),
+        parameters=[
+            PathJoinSubstitution(
+                [FindPackageShare("pos_link"), "config", "pos_link.yaml"]
+            )
+        ],
+    )
+
     delayed_mapping = TimerAction(
         period=3.0,
         actions=[base_to_laser, cartographer],
@@ -211,5 +233,5 @@ def generate_launch_description():
 
     return LaunchDescription(
         declare_args
-        + [lidar, delayed_mapping, delayed_control, delayed_mission]
+        + [lidar, pos_link_node, delayed_mapping, delayed_control, delayed_mission]
     )

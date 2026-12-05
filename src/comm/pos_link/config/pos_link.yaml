@@ -14,8 +14,15 @@ pos_link_bridge:
     # 超过这么多秒没新坐标就告警
     stale_warn_s: 5.0
 
-    # 0x01 UAV_POS 来源：定位节点输出的场地坐标，单位米
+    # 0x01 UAV_POS 来源：优先 /field/current_pose（场地系，米）；若暂未发布则
+    # 旁路回退到 /map/current_pose 并叠加起飞点偏置 (0.35, 0.35) m（不动飞控闭环）
     uav_pose_topic: "/field/current_pose"
+    map_pose_topic: "/map/current_pose"
+    use_map_pose_fallback: true
+    field_pose_priority_timeout_s: 2.0
+    field_origin_x_m: 0.35
+    field_origin_y_m: 0.35
+    field_origin_yaw_rad: 0.0
     # 兼容旧手敲测试话题，单位由 legacy_input_unit 控制
     input_topic: "/pos_link/target"
     legacy_input_unit: "cm"
@@ -29,11 +36,11 @@ pos_link_bridge:
 
     # 场地边界（cm）：赛题 48 dm × 40 dm。30 cm 内夹紧，超出则整帧拒绝
     enforce_field_bounds: true
-    field_x_min_cm: 0
-    field_x_max_cm: 480
-    field_y_min_cm: 0
-    field_y_max_cm: 400
-    clamp_margin_cm: 30
+    field_x_min_cm: 0.0
+    field_x_max_cm: 480.0
+    field_y_min_cm: 0.0
+    field_y_max_cm: 400.0
+    clamp_margin_cm: 30.0
 
     # 上行任务命令去重窗口（秒）：小车按键连发 2~3 次只放行 1 条
     dedup_window_s: 3.0

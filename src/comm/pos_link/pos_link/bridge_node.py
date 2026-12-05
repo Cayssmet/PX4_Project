@@ -44,6 +44,7 @@ from pos_link.protocol_logic import (
     CarCommandFilter,
     FieldBoundsConfig,
     FireBurstTracker,
+    apply_field_origin,
     convert_and_validate_xy,
 )
 
@@ -77,6 +78,12 @@ class PosLinkBridge(Node):
 
         # ---- 话题 ----
         self.declare_parameter("uav_pose_topic", "/field/current_pose")
+        self.declare_parameter("map_pose_topic", "/map/current_pose")
+        self.declare_parameter("use_map_pose_fallback", True)
+        self.declare_parameter("field_pose_priority_timeout_s", 2.0)
+        self.declare_parameter("field_origin_x_m", 0.35)
+        self.declare_parameter("field_origin_y_m", 0.35)
+        self.declare_parameter("field_origin_yaw_rad", 0.0)
         self.declare_parameter("input_topic", "/pos_link/target")
         self.declare_parameter("legacy_input_unit", "cm")
         self.declare_parameter("fire_target_topic", "/mission/fire_target")
@@ -103,6 +110,22 @@ class PosLinkBridge(Node):
         self._stale_warn_s = float(self.get_parameter("stale_warn_s").value)
 
         self._uav_pose_topic = str(self.get_parameter("uav_pose_topic").value)
+        self._map_pose_topic = str(self.get_parameter("map_pose_topic").value)
+        self._use_map_pose_fallback = bool(
+            self.get_parameter("use_map_pose_fallback").value
+        )
+        self._field_pose_priority_timeout_s = max(
+            0.0, float(self.get_parameter("field_pose_priority_timeout_s").value)
+        )
+        self._field_origin_x_m = float(
+            self.get_parameter("field_origin_x_m").value
+        )
+        self._field_origin_y_m = float(
+            self.get_parameter("field_origin_y_m").value
+        )
+        self._field_origin_yaw_rad = float(
+            self.get_parameter("field_origin_yaw_rad").value
+        )
         self._input_topic = str(self.get_parameter("input_topic").value)
         self._legacy_input_unit = str(self.get_parameter("legacy_input_unit").value)
         self._fire_target_topic = str(self.get_parameter("fire_target_topic").value)
@@ -139,6 +162,7 @@ class PosLinkBridge(Node):
         self._peers: List[_PeerConn] = []
         self._uav_pos_cm: Optional[Tuple[int, int]] = None
         self._uav_pos_time = 0.0
+        self._field_pose_time = 0.0
         self._mission_state: Tuple[int, int, int] = (0, 0, 0)
         self._has_mission_status = False
 
@@ -160,6 +184,10 @@ class PosLinkBridge(Node):
         self.create_subscription(
             PoseStamped, self._uav_pose_topic, self._on_uav_pose, 10
         )
+        if self._use_map_pose_fallback and self._map_pose_topic:
+            self.create_subscription(
+                PoseStamped, self._map_pose_topic, self._on_map_pose, 10
+            )
         self.create_subscription(
             PointStamped, self._input_topic, self._on_legacy_target, 10
         )
@@ -386,10 +414,30 @@ class PosLinkBridge(Node):
             self._uav_pos_time = time.monotonic()
 
     def _on_uav_pose(self, msg: PoseStamped) -> None:
-        """定位节点输出：场地坐标，单位米。"""
+        """定位节点输出：场地坐标，单位米（优先于 map_pose 回退）。"""
+        self._field_pose_time = time.monotonic()
         self._update_uav_pos(
             msg.pose.position.x, msg.pose.position.y, "m", "uav_pose"
         )
+
+    def _on_map_pose(self, msg: PoseStamped) -> None:
+        """旁路回退：当 /field/current_pose 未发布时，用 /map/current_pose + 起飞点偏置。"""
+        if not self._use_map_pose_fallback:
+            return
+        if (
+            self._field_pose_time > 0.0
+            and (time.monotonic() - self._field_pose_time)
+            <= self._field_pose_priority_timeout_s
+        ):
+            return
+        fx, fy = apply_field_origin(
+            msg.pose.position.x,
+            msg.pose.position.y,
+            self._field_origin_x_m,
+            self._field_origin_y_m,
+            self._field_origin_yaw_rad,
+        )
+        self._update_uav_pos(fx, fy, "m", "map_pose_fallback")
 
     def _on_legacy_target(self, msg: PointStamped) -> None:
         """兼容旧的手敲测试话题；单位由 legacy_input_unit 决定，默认 cm。"""
