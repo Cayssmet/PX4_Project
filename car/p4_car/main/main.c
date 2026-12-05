@@ -162,8 +162,9 @@ static void nav_test_task(void *arg)
 /* ========================================================================= */
 /* 正式任务：收到树莓派发来的火源坐标就去照射                                */
 /* ========================================================================= */
-/* 链路：树莓派 --WiFi UDP--> ESP32-C6 --UART--> P4（link.c）
- * 这里只做「取坐标 -> 规划前往 -> 停到照射位」，激光笔开关还没接，留了 TODO。 */
+/* 链路：树莓派(TCP Server) --WiFi--> ESP32-C6 --UART--> P4（link.c 解 12B 帧）
+ * 下行 0x01 无人机坐标 / 0x02 火源 / 0x03 状态，上行 0x10 一键启动。
+ * 激光笔开关还没接，留了 TODO。 */
 #if LINK_ENABLE
 static void mission_task(void *arg)
 {
@@ -172,7 +173,7 @@ static void mission_task(void *arg)
     /* 等控制任务起来、陀螺仪零偏标定完（上电要静止约 1 秒） */
     vTaskDelay(pdMS_TO_TICKS(3000));
 
-    ESP_LOGI(TAG, "任务线程就绪，等待火源坐标");
+    ESP_LOGI(TAG, "任务线程就绪，等待 0x02 火源帧");
 
     for (;;) {
         link_fire_t f;
@@ -193,6 +194,51 @@ static void mission_task(void *arg)
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
+}
+
+/* 串口控制台：敲 1~6 再回车 = 上行一帧 MISSION_START（协议 §7.4 免按键联调） */
+static void console_cmd_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        const int c = fgetc(stdin);
+        if (c == EOF) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        if (c >= '1' && c <= '6') {
+            link_send_mission_start((uint8_t)(c - '0'));
+        }
+    }
+}
+
+/* 一键启动按键（可选）：LINK_KEY_GPIO 配成具体引脚才起作用，另一端接 GND */
+static void key_task(void *arg)
+{
+    (void)arg;
+
+#if LINK_KEY_ENABLE
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << LINK_KEY_GPIO,
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+
+    bool last = true;
+    for (;;) {
+        const bool now = gpio_get_level(LINK_KEY_GPIO) != 0;
+        if (last && !now) {
+            link_send_mission_start(LINK_KEY_MISSION_ID);
+        }
+        last = now;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+#else
+    vTaskDelete(NULL);
+#endif
 }
 #endif  /* LINK_ENABLE */
 
@@ -356,11 +402,15 @@ void app_main(void)
 #endif
 
 #if LINK_ENABLE
-    /* ---- 正式任务：等树莓派的火源坐标（C6 转串口转发过来）----
+    /* ---- 正式任务：等树莓派的 12 字节帧（C6 透传过来）----
      * 和 NAV_DEMO_ENABLE 互斥：链路模式跑真活，不跑固定路线。 */
-    link_start();
+    if (link_start() != ESP_OK) {
+        ESP_LOGE(TAG, "链路初始化失败");
+    }
     xTaskCreate(mission_task, "mission", 6144, NULL, 5, NULL);
-    ESP_LOGW(TAG, "等待火源坐标（树莓派 -> WiFi -> C6 -> UART1 IO16/IO23）");
+    xTaskCreate(console_cmd_task, "console", 3072, NULL, 3, NULL);
+    xTaskCreate(key_task, "key", 2048, NULL, 3, NULL);
+    ESP_LOGW(TAG, "链路模式：等待树莓派 0x02 火源帧；串口敲 1~6 回车 = 一键启动");
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

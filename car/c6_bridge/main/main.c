@@ -1,22 +1,20 @@
 /**
  * @file    main.c
- * @brief   ESP32-C6 —— WiFi 热点 + UDP <-> UART 透明桥
+ * @brief   ESP32-C6 —— 树莓派 TCP 桥（协议 v4）
  *
- * 拓扑：
+ * 文档：docs/protocols/CAR_RPI_PROTOCOL_v4.md
  *
- *   树莓派(STA)  --WiFi-->  ESP32-C6(SoftAP, 192.168.4.1:3333)  --UART-->  ESP32-P4
+ * 职责：**纯字节透传**，不解析协议、不补 '\n'、不改任何字节。
  *
- * 职责只有三件：
- *   1. 开热点，让树莓派连进来（现场没有路由器，所以车自己当 AP）
- *   2. 收到 UDP 包 -> 原样加换行 -> 写 UART
- *   3. UART 收到字节 -> 原样发回最后一个给过包的树莓派（"回复发送方"）
+ *   树莓派 AP: PiLink / 192.168.50.1:5000 (TCP Server)
+ *        ▲ │  TCP 长连接，TCP_NODELAY + SO_KEEPALIVE
+ *        │ ▼
+ *   本机 ESP32-C6 (STA, TCP Client)
+ *        │ ▲  UART1 115200 8N1
+ *        ▼ │
+ *   ESP32-P4 (解析 12B 帧)
  *
- * 故意不做协议解析：C6 不认识 FIRE/PING，P4 那边解析。这样换协议只改两端。
- *
- * 接线：
- *   C6 GPIO4 (TX) -> P4 IO23 (RX)
- *   C6 GPIO5 (RX) <- P4 IO16 (TX)
- *   GND 共地，3.3V 各自供电（C6 峰值 350mA，最好单独稳 3.3V）
+ * 为什么 C6 什么都不解析：以后扩展帧类型只改树莓派和 P4 两端，C6 固件零改动。
  */
 
 #include <string.h>
@@ -33,89 +31,83 @@
 
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
+#include "lwip/tcp.h"
+#include "sys/select.h"
 
 #include "driver/uart.h"
 
 static const char *TAG = "c6";
 
-/* ---------------- 配置 ---------------- */
-#define WIFI_SSID       "FIRE-CAR"
-#define WIFI_PASS       "12345678"      /* 至少 8 位，WPA2 */
-#define WIFI_CHANNEL    6               /* 现场干扰大就换 1 或 11 */
+/* ---------------- 配置（协议 §2） ---------------- */
+#define WIFI_SSID       "PiLink"
+#define WIFI_PASS       "raspberry123"
 
-#define UDP_PORT        3333            /* 树莓派往 192.168.4.1:3333 发 */
+#define SERVER_IP       "192.168.50.1"
+#define SERVER_PORT     5000
 
 #define BRIDGE_UART     UART_NUM_1
 #define UART_TX_GPIO    4
 #define UART_RX_GPIO    5
 #define UART_BAUD       115200
 
-static int              s_sock = -1;
-static struct sockaddr_in s_peer;       /* 最后一个发过包的树莓派 */
-static volatile bool    s_have_peer = false;
-static volatile uint32_t s_rx_pkts = 0;   /* 收了多少 UDP 包 */
-static volatile uint32_t s_tx_pkts = 0;   /* 从 UART 收了多少段、回了多少次 */
+static volatile bool     s_wifi_connected = false;
+static volatile bool     s_need_reconnect = false;
+static volatile bool     s_tcp_connected  = false;
+static volatile uint32_t s_rx_bytes = 0;
+static volatile uint32_t s_tx_bytes = 0;
 
 /* ------------------------------------------------------------------------ */
-/* WiFi 事件                                                                 */
+/* 事件回调：只置标志，绝不在这里延时或阻塞                                  */
 /* ------------------------------------------------------------------------ */
-static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
-    (void)data;
 
-    if (base != WIFI_EVENT) {
-        return;
-    }
-    if (id == WIFI_EVENT_AP_STACONNECTED) {
-        ESP_LOGI(TAG, "客户端已连接");
-    } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
-        ESP_LOGW(TAG, "客户端断开");
-        s_have_peer = false;
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_STA_START) {
+            esp_wifi_connect();
+        } else if (id == WIFI_EVENT_STA_CONNECTED) {
+            ESP_LOGI(TAG, "已连上热点 %s", WIFI_SSID);
+        } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            s_wifi_connected = false;
+            s_need_reconnect = true;      /* 交给重连任务处理，回调里不 delay */
+            ESP_LOGW(TAG, "热点断开，等待重连");
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *e = (const ip_event_got_ip_t *)data;
+        s_wifi_connected = true;
+        s_need_reconnect = false;
+        ESP_LOGI(TAG, "拿到 IP：" IPSTR "，即将连接 %s:%d",
+                 IP2STR(&e->ip_info.ip), SERVER_IP, SERVER_PORT);
     }
 }
 
-static void wifi_start_ap(void)
+static void wifi_start_sta(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_ap();
+    esp_netif_create_default_wifi_sta();
 
     const wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
 
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                               wifi_event_handler, NULL));
+                                               event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                               event_handler, NULL));
 
-    wifi_config_t ap_cfg = {
-        .ap = {
-            .ssid            = WIFI_SSID,
-            .ssid_len        = strlen(WIFI_SSID),
-            .password        = WIFI_PASS,
-            .channel         = WIFI_CHANNEL,
-            .max_connection  = 2,
-            .authmode        = WIFI_AUTH_WPA2_PSK,
-        },
-    };
+    wifi_config_t cfg = { 0 };
+    strncpy((char *)cfg.sta.ssid, WIFI_SSID, sizeof(cfg.sta.ssid) - 1);
+    strncpy((char *)cfg.sta.password, WIFI_PASS, sizeof(cfg.sta.password) - 1);
+    /* 协议 §7.2：必须显式设 WPA_PSK，否则连 NetworkManager 热点会 reason=211 */
+    cfg.sta.threshold.authmode = WIFI_AUTH_WPA_PSK;
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));   /* 热点关省电，降低延迟 */
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));      /* 关省电，降延迟 */
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "热点已开：SSID=%s 密码=%s 信道=%d，车 IP=192.168.4.1:%d",
-             WIFI_SSID, WIFI_PASS, WIFI_CHANNEL, UDP_PORT);
-
-    /* 把热点自己的 IP 打出来，确认确实是 192.168.4.1（不是 192.168.5.1 之类） */
-    esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
-    if (ap != NULL) {
-        esp_netif_ip_info_t ip = { 0 };
-        if (esp_netif_get_ip_info(ap, &ip) == ESP_OK) {
-            ESP_LOGI(TAG, "热点实际 IP：%s，网关 %s",
-                     ip4addr_ntoa((const ip4_addr_t *)&ip.ip),
-                     ip4addr_ntoa((const ip4_addr_t *)&ip.gw));
-        }
-    }
+    ESP_LOGI(TAG, "STA 启动：SSID=%s，目标 %s:%d", WIFI_SSID, SERVER_IP, SERVER_PORT);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -131,73 +123,114 @@ static void uart_bridge_init(void)
         .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(BRIDGE_UART, 2048, 2048, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(BRIDGE_UART, 2048, 1024, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(BRIDGE_UART, &cfg));
     ESP_ERROR_CHECK(uart_set_pin(BRIDGE_UART, UART_TX_GPIO, UART_RX_GPIO,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-    ESP_LOGI(TAG, "UART1 就绪：TX=%d RX=%d %d 8N1", UART_TX_GPIO, UART_RX_GPIO, UART_BAUD);
+    ESP_LOGI(TAG, "UART1 就绪：TX=%d RX=%d %d 8N1（纯字节透传）",
+             UART_TX_GPIO, UART_RX_GPIO, UART_BAUD);
 }
 
 /* ------------------------------------------------------------------------ */
-/* 任务 1：UDP -> UART                                                       */
+/* 重连任务：退避重连，不在回调里干活                                        */
 /* ------------------------------------------------------------------------ */
-static void udp_to_uart_task(void *arg)
+static void reconnect_task(void *arg)
 {
     (void)arg;
-
-    char buf[160];
-
     for (;;) {
-        struct sockaddr_in from;
-        socklen_t from_len = sizeof(from);
-
-        const int n = recvfrom(s_sock, buf, sizeof(buf) - 1, 0,
-                               (struct sockaddr *)&from, &from_len);
-        if (n <= 0) {
-            continue;
+        if (s_need_reconnect && !s_wifi_connected) {
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            s_need_reconnect = false;
+            ESP_LOGI(TAG, "重连热点……");
+            esp_wifi_connect();
         }
-
-        /* 记住对方，回程要用 */
-        if (!s_have_peer) {
-            ESP_LOGI(TAG, "收到第一个包，来自 %s:%d", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
-        }
-        s_peer = from;
-        s_have_peer = true;
-        s_rx_pkts++;
-
-        /* 保证以换行结尾，P4 是按行解析的 */
-        if (buf[n - 1] != '\n') {
-            buf[n] = '\n';
-            uart_write_bytes(BRIDGE_UART, buf, n + 1);
-        } else {
-            uart_write_bytes(BRIDGE_UART, buf, n);
-        }
-
-        ESP_LOGD(TAG, "UDP %d 字节 -> UART", n);
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
 /* ------------------------------------------------------------------------ */
-/* 任务 2：UART -> UDP                                                       */
+/* TCP 桥：连接 192.168.50.1:5000，双向原样转发                              */
 /* ------------------------------------------------------------------------ */
-static void uart_to_udp_task(void *arg)
+static void tcp_bridge_task(void *arg)
 {
     (void)arg;
-
-    uint8_t buf[160];
+    uint8_t buf[256];
+    int backoff_ms = 1000;
 
     for (;;) {
-        const int n = uart_read_bytes(BRIDGE_UART, buf, sizeof(buf), pdMS_TO_TICKS(50));
-        if (n <= 0 || !s_have_peer) {
+        if (!s_wifi_connected) {
+            vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
-        sendto(s_sock, buf, n, 0, (const struct sockaddr *)&s_peer, sizeof(s_peer));
-        s_tx_pkts++;
+
+        const int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sock < 0) {
+            vTaskDelay(pdMS_TO_TICKS(backoff_ms));
+            continue;
+        }
+
+        const int one = 1;
+        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(SERVER_PORT);
+        inet_pton(AF_INET, SERVER_IP, &dst.sin_addr);
+
+        if (connect(sock, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
+            close(sock);
+            ESP_LOGW(TAG, "连不上 %s:%d，%d ms 后重试", SERVER_IP, SERVER_PORT, backoff_ms);
+            vTaskDelay(pdMS_TO_TICKS(backoff_ms));
+            backoff_ms = (backoff_ms < 8000) ? backoff_ms * 2 : 8000;
+            continue;
+        }
+
+        backoff_ms = 1000;
+        s_tcp_connected = true;
+        ESP_LOGI(TAG, "TCP 已连上树莓派 %s:%d", SERVER_IP, SERVER_PORT);
+
+        while (1) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sock, &rfds);
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
+
+            const int sel = select(sock + 1, &rfds, NULL, NULL, &tv);
+
+            if (sel > 0 && FD_ISSET(sock, &rfds)) {
+                const int n = recv(sock, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    ESP_LOGW(TAG, "TCP 断开（recv=%d）", n);
+                    break;
+                }
+                uart_write_bytes(BRIDGE_UART, buf, n);   /* 原样，不补 '\n' */
+                s_rx_bytes += n;
+            } else if (sel < 0) {
+                ESP_LOGW(TAG, "select 出错，重连");
+                break;
+            }
+
+            /* 上行：P4 发来的字节原样送 TCP */
+            const int m = uart_read_bytes(BRIDGE_UART, buf, sizeof(buf), 0);
+            if (m > 0) {
+                if (send(sock, buf, m, 0) < 0) {
+                    ESP_LOGW(TAG, "发送失败，重连");
+                    break;
+                }
+                s_tx_bytes += m;
+            }
+        }
+
+        s_tcp_connected = false;
+        close(sock);
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
 /* ------------------------------------------------------------------------ */
-/* 任务 3：每 5 秒报一次流量，现场排查时一眼看出卡在哪一段                   */
+/* 状态日志                                                                  */
 /* ------------------------------------------------------------------------ */
 static void status_task(void *arg)
 {
@@ -207,33 +240,25 @@ static void status_task(void *arg)
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000));
-        const uint32_t rx = s_rx_pkts;
-        const uint32_t tx = s_tx_pkts;
-
-        /* 有多少客户端连在热点上——0 个就说明电脑压根没连进来，
-         * 不用再怀疑端口和防火墙。 */
-        wifi_sta_list_t clients = { 0 };
-        const int n_sta = (esp_wifi_ap_get_sta_list(&clients) == ESP_OK) ? clients.num : -1;
+        const uint32_t rx = s_rx_bytes;
+        const uint32_t tx = s_tx_bytes;
 
         if (rx == last_rx && tx == last_tx) {
-            ESP_LOGW(TAG, "5 秒无数据（收 %lu / 回 %lu），热点在线客户端 %d 个",
-                     (unsigned long)rx, (unsigned long)tx, n_sta);
-            if (n_sta == 0) {
-                ESP_LOGW(TAG, "  -> 没有设备连上热点，先解决 WiFi 连接");
-            } else {
-                ESP_LOGW(TAG, "  -> 有设备连着但没发包：IP 发错了 / 防火墙 / 代理软件劫持了 UDP");
-            }
+            ESP_LOGW(TAG, "5 秒无数据（WIFI %s / TCP %s）累计 收%lu 发%lu 字节",
+                     s_wifi_connected ? "OK" : "断",
+                     s_tcp_connected ? "OK" : "断",
+                     (unsigned long)rx, (unsigned long)tx);
         } else {
-            ESP_LOGI(TAG, "累计：WiFi->串口 %lu 包，串口->WiFi %lu 次，客户端 %d 个",
-                     (unsigned long)rx, (unsigned long)tx, n_sta);
+            ESP_LOGI(TAG, "累计 收 %lu / 发 %lu 字节（WIFI %s / TCP %s）",
+                     (unsigned long)rx, (unsigned long)tx,
+                     s_wifi_connected ? "OK" : "断",
+                     s_tcp_connected ? "OK" : "断");
         }
         last_rx = rx;
         last_tx = tx;
     }
 }
 
-/* ------------------------------------------------------------------------ */
-/* 主流程                                                                    */
 /* ------------------------------------------------------------------------ */
 void app_main(void)
 {
@@ -244,27 +269,10 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    wifi_start_ap();
     uart_bridge_init();
+    wifi_start_sta();
 
-    s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s_sock < 0) {
-        ESP_LOGE(TAG, "UDP socket 创建失败");
-        return;
-    }
-
-    const struct sockaddr_in local = {
-        .sin_family      = AF_INET,
-        .sin_port        = htons(UDP_PORT),
-        .sin_addr.s_addr = htonl(INADDR_ANY),
-    };
-    if (bind(s_sock, (const struct sockaddr *)&local, sizeof(local)) < 0) {
-        ESP_LOGE(TAG, "UDP 端口 %d 绑定失败", UDP_PORT);
-        return;
-    }
-    ESP_LOGI(TAG, "UDP 已监听 %d，等待树莓派发数据", UDP_PORT);
-
-    xTaskCreate(udp_to_uart_task, "udp2uart", 4096, NULL, 5, NULL);
-    xTaskCreate(uart_to_udp_task, "uart2udp", 4096, NULL, 5, NULL);
-    xTaskCreate(status_task,      "status",   3072, NULL, 3, NULL);
+    xTaskCreate(reconnect_task,  "reconn", 3072, NULL, 4, NULL);
+    xTaskCreate(tcp_bridge_task, "tcp",    4096, NULL, 5, NULL);
+    xTaskCreate(status_task,     "status", 3072, NULL, 3, NULL);
 }

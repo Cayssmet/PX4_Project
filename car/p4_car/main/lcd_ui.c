@@ -106,6 +106,9 @@ enum {
     C_TEXT,
     C_DIM,
     C_GOAL,
+    C_UAV,
+    C_TRACK,
+    C_FIRE,
     C_COUNT
 };
 
@@ -120,6 +123,9 @@ static const uint16_t s_pal[C_COUNT] = {
     [C_TEXT]       = LCD_RGB565(235, 235, 235),
     [C_DIM]        = LCD_RGB565(140, 140, 150),
     [C_GOAL]       = LCD_RGB565(255, 170,  0),
+    [C_UAV]        = LCD_RGB565( 80, 230, 255),
+    [C_TRACK]      = LCD_RGB565( 30,  90, 120),
+    [C_FIRE]       = LCD_RGB565(255, 110,  0),
 };
 
 /* ========================================================================= */
@@ -333,8 +339,44 @@ static void draw_map(const nav_pose_t *p, const float *path, int n)
     fb_line(cx, cy, ax, ay, C_CAR);
     fb_disc(cx, cy, 3, C_CAR);
 
+    /* ---- 无人机航迹 + 当前位置（协议 v4 的 0x01 帧）---- */
+    float trk[64];
+    const int tn = link_get_track(trk, 32);
+    for (int i = 1; i < tn; i++) {
+        fb_line(sx(trk[2 * i - 2]), sy(trk[2 * i - 1]),
+                sx(trk[2 * i]),     sy(trk[2 * i + 1]), C_TRACK);
+    }
+
+    link_uav_pos_t uav;
+    link_get_uav_pos(&uav);
+    if (uav.valid) {
+        const int ux = sx(uav.x_dm);
+        const int uy = sy(uav.y_dm);
+        fb_line(ux - 6, uy, ux + 6, uy, C_UAV);
+        fb_line(ux, uy - 6, ux, uy + 6, C_UAV);
+        fb_disc(ux, uy, 2, C_UAV);
+    }
+
+    /* ---- 火源（0x02 帧）---- */
+    link_fire_t fire;
+    if (link_peek_fire(&fire)) {
+        const int fx = sx(fire.x_dm);
+        const int fy = sy(fire.y_dm);
+        fb_frame(fx - 4, fy - 4, 9, 9, C_FIRE);
+        fb_frame(fx - 2, fy - 2, 5, 5, C_FIRE);
+    }
+
     /* 场地边框 */
     fb_frame(MAP_X0, MAP_Y0, MAP_W, MAP_H, C_DIM);
+}
+
+static const char *uav_state_name(uint8_t s)
+{
+    static const char *const names[] = {
+        "IDLE", "READY", "TAKEOFF", "PATROL", "APPROACH",
+        "DESCEND", "DROP", "HOME", "LAND", "DONE", "ABORT"
+    };
+    return (s <= 10) ? names[s] : "?";
 }
 
 static void draw_footer(const float *path, int n)
@@ -345,35 +387,54 @@ static void draw_footer(const float *path, int n)
 
     /* ---- 右侧信息栏（80px 宽，1 倍字约 12 个字符一行）---- */
     const int x = PANEL_X;
-    int y = MAP_Y0 + 8;
+    int y = MAP_Y0 + 6;
 
+    const bool alive = link_is_alive();
+    fb_text(x, y, alive ? "LINK OK" : "LINK --", 1, alive ? C_ROUTE : C_CAR);
+    y += 16;
+
+    /* 无人机坐标 + 航程 */
+    link_uav_pos_t uav;
+    link_get_uav_pos(&uav);
+    fb_text(x, y, "UAV", 1, C_UAV);      y += 10;
+    if (uav.valid) {
+        fb_textf(x, y, 1, C_UAV, "%0.1f,%0.1f", (double)uav.x_dm, (double)uav.y_dm);
+    } else {
+        fb_text(x, y, "--", 1, C_DIM);
+    }
+    y += 10;
+    fb_text(x, y, "ODO", 1, C_DIM);      y += 10;
+    fb_textf(x, y, 1, C_TEXT, "%0.1fDM", (double)uav.odo_dm);  y += 10;
+
+    /* 无人机状态 */
+    link_uav_state_t st;
+    link_get_uav_state(&st);
+    fb_textf(x, y, 1, C_DIM, "ST %d", st.state);  y += 10;
+    fb_text(x, y, uav_state_name(st.state), 1, C_DIM);  y += 14;
+
+    /* 火源 */
+    link_fire_t f;
+    fb_text(x, y, "FIRE", 1, C_FIRE);    y += 10;
+    if (link_peek_fire(&f)) {
+        fb_textf(x, y, 1, C_FIRE, "%0.1f", (double)f.x_dm);  y += 10;
+        fb_textf(x, y, 1, C_FIRE, "%0.1f", (double)f.y_dm);  y += 12;
+    } else {
+        fb_text(x, y, "--", 1, C_DIM);   y += 20;
+    }
+
+    /* 导航目标 + 路径长度 */
+    fb_text(x, y, "TGT", 1, C_GOAL);     y += 10;
     if (n > 0) {
         float len = 0.0f;
         for (int i = 1; i < n; i++) {
             len += hypotf(path[2 * i] - path[2 * i - 2],
                           path[2 * i + 1] - path[2 * i - 1]);
         }
-        fb_text(x, y, "TGT", 1, C_GOAL);                              y += 10;
-        fb_textf(x, y, 1, C_GOAL, "X%0.1f", (double)path[2 * (n - 1)]);   y += 10;
-        fb_textf(x, y, 1, C_GOAL, "Y%0.1f", (double)path[2 * (n - 1) + 1]); y += 16;
-        fb_text(x, y, "LEN", 1, C_DIM);                               y += 10;
-        fb_textf(x, y, 1, C_TEXT, "%0.1fDM", (double)len);            y += 16;
-        fb_textf(x, y, 1, C_DIM, "PTS %d", n);
+        fb_textf(x, y, 1, C_GOAL, "%0.1f", (double)path[2 * (n - 1)]);      y += 10;
+        fb_textf(x, y, 1, C_GOAL, "%0.1f", (double)path[2 * (n - 1) + 1]);  y += 10;
+        fb_textf(x, y, 1, C_TEXT, "%0.1fDM", (double)len);
     } else {
-        fb_text(x, y, "IDLE", 1, C_DIM);                              y += 10;
-        fb_text(x, y, "NO", 1, C_DIM);                                y += 10;
-        fb_text(x, y, "TGT", 1, C_DIM);
-    }
-
-    /* ---- 链路状态 + 最近一次火源坐标（固定在信息栏底部）---- */
-    const int ly = MAP_Y1 - 30;
-    const bool alive = link_is_alive();
-    fb_text(x, ly, alive ? "LINK OK" : "LINK --", 1, alive ? C_ROUTE : C_CAR);
-
-    link_fire_t f;
-    if (link_peek_fire(&f)) {
-        fb_textf(x, ly + 12, 1, C_GOAL, "F%0.1f", (double)f.x_dm);
-        fb_textf(x, ly + 22, 1, C_GOAL, "%0.1f", (double)f.y_dm);
+        fb_text(x, y, "--", 1, C_DIM);
     }
 
     /* ---- 底部参数行（场地正下方那 8 像素）---- */

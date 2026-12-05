@@ -9,8 +9,8 @@
 
 ```
 car/
-├── p4_car/      ESP32-P4 主控工程（ESP-IDF 5.3.5）: 底盘/里程计/陀螺仪/A*/屏幕
-└── c6_bridge/   ESP32-C6 工程（ESP-IDF 5.3.5）: WiFi 收发，串口转发给 P4
+├── p4_car/      ESP32-P4 主控工程（ESP-IDF 5.3.5）: 底盘/里程计/陀螺仪/A*/屏幕/协议解析
+└── c6_bridge/   ESP32-C6 工程（ESP-IDF 5.3.5）: WiFi STA + TCP 客户端，纯字节透传
 ```
 
 分两块板的原因：**ESP32-P4 没有射频**（没有 WiFi/蓝牙），WiFi 必须外挂一颗 C6。
@@ -50,48 +50,83 @@ idf.py -p COM6 flash monitor
 > `set-target` 会执行 `fullclean`；如果 `build/` 是上次失败留下的残缺目录，
 > 它会拒绝自动删除，手动 `rm -r build` 再重来即可。
 
-⚠ 两个工程都必须用 **IDF 5.3.5**。换版本要重跑 `idf.py set-target`，否则 `build/` 里的
-CMake 缓存会对不上（报 “source ... does not match the source ... used to generate cache”），
-把 `build/` 删掉重新生成即可。
+## 与树莓派通信（协议 v4，已实现）
+
+权威规范：`../docs/protocols/CAR_RPI_PROTOCOL_v4.md`
+
+```
+树莓派 (AP PiLink 192.168.50.1:5000, TCP Server)
+   ▲ │  TCP 长连接，TCP_NODELAY + SO_KEEPALIVE
+   │ ▼
+ESP32-C6 (STA + TCP Client，纯字节透传，不解析协议)
+   ▲ │  UART1 115200 8N1
+   │ ▼
+ESP32-P4 (解析 12 字节帧)
+```
+
+**帧格式**（全部小端）：
+
+```
+AA 55 | TYPE | seq | p1(int16) | p2(int16) | CRC16-CCITT | 0D 0A
+                                                  ↑ 覆盖 [0..7]
+```
+
+| 方向 | TYPE | 含义 | 车端行为 |
+|---|---|---|---|
+| 派→车 | 0x01 | 无人机坐标 (cm) | 屏幕显示 + 累计航程 + 画航迹 |
+| 派→车 | 0x02 | 火源坐标 (cm) | 5 帧去重后触发一次导航 |
+| 派→车 | 0x03 | 无人机状态 + 标志 | 屏幕显示状态码，并刷新链路保活 |
+| 车→派 | 0x10 | 一键启动 mission_id | 串口敲 1~6 回车，或接按键 |
+
+**车端实现要点**（`p4_car/main/link.c`）：
+
+- 帧解析带**防吞帧重同步**：任一校验失败只丢前 2 字节，不整段丢 12 字节
+- `LINK_TIMEOUT_MS = 3000`：树莓派 1 Hz 保活，超过 3 秒没帧才算断链
+- 火源去重：距离 < 0.2 dm 且间隔 < 3 s 视为同一帧，只触发一次
+- 航程累加：相邻 `0x01` 位移 > 0.3 dm 才计入；收到 `MISSION_START` 或
+  无人机进入 `TAKEOFF(2)` 时清零
+- UART TX 缓冲 512 字节（上行 0x10 需要，不能是 0）
+
+**C6 实现要点**（`c6_bridge/main/main.c`）：
+
+- STA 连 `PiLink`，必须显式 `threshold.authmode = WIFI_AUTH_WPA_PSK`（否则 reason=211）
+- `esp_wifi_set_ps(WIFI_PS_NONE)` 关省电
+- 重连退避放在独立任务里，**WiFi 事件回调内不调用 `vTaskDelay`**
+- 收到 TCP 字节原样写 UART，UART 字节原样发 TCP，**不补 `\n`、不改字节**
+
+## 屏幕
+
+320×240 横屏，8 Hz 刷新：
+
+- 左 240×200：场地 48×40 dm（5 px/dm），6 个街区 + 膨胀区、A* 航线（绿）、
+  车（红点+朝向线）、**无人机航迹（深蓝）+ 当前位置（青色十字）**、火源（橙色双框）
+- 右侧信息栏：链路状态、无人机坐标、累计航程、无人机状态码、火源坐标、导航目标
+- 顶部：车位姿 + 航向 + NAV/IDLE
 
 ## 当前状态
 
-已完成并验证：
+已完成：
 
-- 电机 / 编码器 / 速度环（前馈 + PI）
-- 原地转向：低速 5% 下 90° 精度 ±1°（航向用陀螺仪，编码器转向时打滑不可信）
-- A* 路径规划 + 膨胀判定（车按外接圆 r=2.25 dm 膨胀街区）
-- 2.4" 屏幕：场地地图 + 规划航线 + 车位姿，8 Hz 刷新
-- C6 WiFi 桥（AP + UDP）与 P4 串口链路
+- 电机 / 编码器 / 速度环，原地转向 5% 速度下 90° 精度 ±1°（航向用陀螺仪）
+- A* 路径规划 + 外接圆膨胀（r = 2.25 dm）
+- 2.4" 屏幕：地图 + 航线 + 航迹 + 位姿
+- **协议 v4 全链路**：C6 STA+TCP、P4 12B 帧解析、0x10 一键启动上行
 
 未完成：
 
 - 激光笔开关（`p4_car/main/main.c` 的 `mission_task` 里留了 TODO，等定 GPIO）
-- **与树莓派协议尚未对齐**，见下节
+- 任务号选择菜单（现在串口直接敲 1~6；按键只发一个固定任务号）
 
-## ⚠ 与树莓派通信协议的差异（待对齐）
+## 联调（协议 §7.4）
 
-树莓派端 `src/comm/pos_link` 已经定好了协议：
+1. 树莓派起 `pos_link`，C6 + P4 上电 → P4 屏幕 1 秒内 `LINK OK`
+2. 树莓派 `ros2 topic pub --once /mission/status ...` → P4 屏幕状态码跟着变
+3. `ros2 topic pub --once /mission/fire_target ...` → P4 收到火源，开始规划
+4. 车端串口敲 `2` + 回车 → 树莓派 `ros2 topic echo /car/mission_cmd` 应收到 1 条
 
-- 树莓派开热点 `PiLink`，地址 `192.168.50.1:5000`
-- 车作为 **TCP 客户端**连上去
-- 帧格式：12 字节定长二进制
-  `AA 55 | 0x01 | seq | x(int16 LE) | y(int16 LE) | CRC16-CCITT(LE) | 0D 0A`
-
-而本目录当前实现的是：
-
-- C6 自己开热点 `FIRE-CAR`，树莓派当 STA 连车
-- **UDP** 3333 端口，文本行 `FIRE,<x>,<y>`
-
-两者不能互通。因为 `src/` 不归我们改，**正确做法是车这边改**：
-
-1. `c6_bridge` 从 AP 改成 **STA**，连树莓派的 `PiLink`
-2. UDP 改成 **TCP 客户端**，连 `192.168.50.1:5000`
-3. 收到 12 字节帧后**原样**经 UART 转给 P4
-4. `p4_car` 的 `link.c` 从解析文本行改成解析 12 字节帧（帧头/CRC 校验）
-
-改动量：`c6_bridge/main/main.c` 约 80 行，`p4_car/main/link.c` 约 60 行。
-在没对齐之前，车只能做本地测试（`NAV_DEMO_ENABLE=1` 的固定坐标路线）。
+> 没有树莓派时想本地测：用 PC 开热点（SSID/密码改成 `PiLink`/`raspberry123`），
+> 把 `c6_bridge/main/main.c` 里的 `SERVER_IP` 改成 PC 的热点网关地址（Windows 默认
+> `192.168.137.1`），再在 PC 上起一个 TCP server 发 12 字节帧即可。
 
 ## 不要提交的东西
 

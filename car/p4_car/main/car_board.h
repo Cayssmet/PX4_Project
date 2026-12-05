@@ -526,20 +526,32 @@
 #define LCD_BL_LEDC_CHANNEL         LEDC_CHANNEL_4
 
 /* ========================================================================= */
-/* 17. 涓?ESP32-C6 鐨勪覆鍙ｉ摼璺紙C6 鍋?WiFi 鐑偣锛岃浆鍙戞爲鑾撴淳鍙戞潵鐨勭伀婧愬潗鏍囷級   */
+/* 17. 与树莓派通信链路（协议 v4：12 字节定长二进制帧）                      */
 /* ========================================================================= */
-/* P4 娌℃湁灏勯锛學iFi 鐢卞鎸傜殑 ESP32-C6 璐熻矗銆侰6 寮€ SoftAP锛堟爲鑾撴淳褰?STA 杩炶繘鏉ワ級锛? * 鏀跺埌 UDP 鍚庡師鏍疯浆鍙戝埌 UART锛孭4 杩欒竟鍙В鏋愭枃鏈锛屼笉璺?TCP/IP銆? *
- * 鎺ョ嚎锛堝拰灞忕殑 IO9~IO14 涓嶅啿绐侊級锛? *   P4 IO16 (TX) -> C6 RX
- *   P4 IO23 (RX) <- C6 TX
- *   GND å¿é¡»å±å°
+/* 拓扑：树莓派 AP(PiLink, 192.168.50.1:5000, TCP Server)
+ *        -> ESP32-C6（STA + TCP Client，纯字节透传，不解析协议）
+ *        -> UART1 -> ESP32-P4（本工程解析 12B 帧）
  *
- * 鍗忚锛?15200 8N1锛屼竴琛屼竴鏉★紝\n 缁撳熬锛夛細
- *   FIRE,<x>,<y>    ç«æºåæ ï¼dm
- *   PING            蹇冭烦锛?Hz锛汸4 鐢?1.5s 娌℃敹鍒颁换浣曡鍒ら摼璺柇
+ * 接线：
+ *   P4 IO16 (TX) -> C6 GPIO5 (RX)
+ *   P4 IO23 (RX) <- C6 GPIO4 (TX)
+ *   GND 必须短粗共地
  *
- * 鈿?榛樿鍏抽棴锛堣繕娌℃帴绾匡級銆傛帴濂界嚎鎶婂畠鏀规垚 1锛涙敼鎴?1 涔嬪悗 NAV_DEMO_ENABLE 鐨? *   鍥哄畾璺嚎娴嬭瘯浼氳嚜鍔ㄨ烦杩囷紝鏀圭敱鏀跺埌鍧愭爣椹卞姩銆? */
+ * 帧格式：AA 55 | TYPE | seq | p1(int16) | p2(int16) | CRC16-CCITT | 0D 0A
+ *   下行 0x01 无人机坐标(cm) / 0x02 火源坐标(cm) / 0x03 无人机状态
+ *   上行 0x10 一键启动（mission_id + 魔数 0x5A5A，连发 3 帧）
+ * 详见 docs/protocols/CAR_RPI_PROTOCOL_v4.md
+ *
+ * ⚠ LINK_ENABLE=1 时不跑固定路线测试，车只在收到 0x02 火源后行动。 */
 #define LINK_ENABLE                 1
 #define LINK_PIN_TX                 GPIO_NUM_16
 #define LINK_PIN_RX                 GPIO_NUM_23
 #define LINK_BAUD                   115200
-#define LINK_TIMEOUT_MS             1500    /* 瓒呰繃杩欎箞涔呮病鏀跺埌浠讳綍涓€琛?= 閾捐矾鏂?*/
+#define LINK_TIMEOUT_MS             3000    /* 树莓派 1Hz 保活；1.5s 容易误报断链 */
+
+/* 一键启动按键（另一端接 GND 的轻触开关，内部上拉，按下为低）。
+ * LINK_KEY_ENABLE=0 时不接按键，改用串口指令 1~6 触发。
+ * ⚠ 不要用「GPIO >= 0」做 #if 判断：GPIO_NUM_NC 是枚举不是宏，预处理器会当成 0。 */
+#define LINK_KEY_ENABLE             0
+#define LINK_KEY_GPIO               GPIO_NUM_15
+#define LINK_KEY_MISSION_ID         2       /* 按键对应的任务号（1 基本 2 发挥 3/4/5 调试） */
