@@ -264,10 +264,14 @@ static void fb_textf(int x, int y, int scale, uint8_t c, const char *fmt, ...)
 /* ========================================================================= */
 static void draw_header(const nav_pose_t *p, int n)
 {
-    /* 一行放下位姿 + 航向 + 状态：13+1+5+1+3 = 21 个字符，2 倍字宽 252px，屏宽 320 够 */
-    fb_textf(4, 5, 2, C_TEXT, "X%5.1f Y%5.1f H%4.0f %s",
-             (double)p->x_dm, (double)p->y_dm, (double)p->heading_deg,
-             (n > 0) ? "NAV" : "IDLE");
+    /* 位姿 + 航向（左侧） */
+    fb_textf(4, 5, 2, C_TEXT, "X%5.1f Y%5.1f H%4.0f",
+             (double)p->x_dm, (double)p->y_dm, (double)p->heading_deg);
+
+    /* 右上角：当前选中的题号，导航中变绿 */
+    char m[8];
+    snprintf(m, sizeof(m), "M%d", (int)link_get_selected_mission());
+    fb_text(s_w - 6 - 12 * (int)strlen(m), 5, m, 2, (n > 0) ? C_ROUTE : C_GOAL);
 }
 
 static void draw_map(const nav_pose_t *p, const float *path, int n)
@@ -388,6 +392,14 @@ static void draw_footer(const float *path, int n)
     /* ---- 右侧信息栏（80px 宽，1 倍字约 12 个字符一行）---- */
     const int x = PANEL_X;
     int y = MAP_Y0 + 6;
+
+    /* 当前题号 + 按键提示 */
+    fb_textf(x, y, 1, C_GOAL, "MISSION %d", (int)link_get_selected_mission());
+    y += 12;
+#if LINK_KEY_ENABLE
+    fb_text(x, y, "HOLD:SEND", 1, C_DIM);
+    y += 12;
+#endif
 
     const bool alive = link_is_alive();
     fb_text(x, y, alive ? "LINK OK" : "LINK --", 1, alive ? C_ROUTE : C_CAR);

@@ -90,3 +90,10 @@ uint32_t link_error_count(void);   /* 校验失败/重同步次数 */
  * @param mission_id 1..5
  */
 esp_err_t link_send_mission_start(uint8_t mission_id);
+
+/** 当前选中的任务号（按键选题 / 屏幕显示用），1..5 */
+void    link_set_selected_mission(uint8_t id);
+uint8_t link_get_selected_mission(void);
+
+/** 用当前选中的任务号上行 MISSION_START */
+esp_err_t link_send_selected_mission(void);

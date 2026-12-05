@@ -289,6 +289,26 @@ static void link_task(void *arg)
 /* ========================================================================= */
 /* 上行 0x10 MISSION_START                                                   */
 /* ========================================================================= */
+static uint8_t s_mission_sel = 2;       /* 默认发挥部分 */
+
+void link_set_selected_mission(uint8_t id)
+{
+    if (id < 1 || id > 6) {
+        return;
+    }
+    s_mission_sel = id;
+}
+
+uint8_t link_get_selected_mission(void)
+{
+    return s_mission_sel;
+}
+
+esp_err_t link_send_selected_mission(void)
+{
+    return link_send_mission_start(s_mission_sel);
+}
+
 esp_err_t link_send_mission_start(uint8_t mission_id)
 {
     if (mission_id < 1 || mission_id > 6) {

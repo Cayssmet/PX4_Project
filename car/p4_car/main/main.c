@@ -207,12 +207,13 @@ static void console_cmd_task(void *arg)
             continue;
         }
         if (c >= '1' && c <= '6') {
+            link_set_selected_mission((uint8_t)(c - '0'));
             link_send_mission_start((uint8_t)(c - '0'));
         }
     }
 }
 
-/* 一键启动按键（可选）：LINK_KEY_GPIO 配成具体引脚才起作用，另一端接 GND */
+/* 一键启动按键（板载 BOOT 键）：短按切换题号，长按 0.8 秒发送 MISSION_START */
 static void key_task(void *arg)
 {
     (void)arg;
@@ -227,23 +228,36 @@ static void key_task(void *arg)
     };
     gpio_config(&io);
 
-    ESP_LOGI(TAG, "一键启动按键就绪：BOOT 键 IO%d（按下上行 MISSION_START id=%d）",
-             LINK_KEY_GPIO, LINK_KEY_MISSION_ID);
+    ESP_LOGI(TAG, "BOOT 键就绪：短按选题，长按 0.8s 发送（当前 M%d）",
+             link_get_selected_mission());
 
-    bool down = false;
-    int  stable = 0;
+    bool       down = false;
+    bool       fired = false;          /* 本次按下已经发过帧，松手时不再切换 */
+    TickType_t t_press = 0;
 
     for (;;) {
-        const bool pressed = (gpio_get_level(LINK_KEY_GPIO) == 0);   /* 按下为低 */
+        const bool       pressed = (gpio_get_level(LINK_KEY_GPIO) == 0);   /* 按下为低 */
+        const TickType_t now = xTaskGetTickCount();
 
-        if (pressed == down) {
-            stable = 0;
-        } else if (++stable >= 2) {           /* 连续 2 次采样一致 = 稳定 40ms，消抖 */
-            down = pressed;
-            stable = 0;
-            if (down) {
-                ESP_LOGW(TAG, "BOOT 键按下 -> 上行 MISSION_START id=%d", LINK_KEY_MISSION_ID);
-                link_send_mission_start(LINK_KEY_MISSION_ID);
+        if (pressed && !down) {
+            down = true;
+            fired = false;
+            t_press = now;
+        } else if (pressed && down && !fired &&
+                   ((now - t_press) * portTICK_PERIOD_MS >= 800U)) {
+            fired = true;
+            ESP_LOGW(TAG, "长按确认 -> 上行 MISSION_START id=%d",
+                     link_get_selected_mission());
+            link_send_selected_mission();
+        } else if (!pressed && down) {
+            down = false;
+            if (!fired) {
+                uint8_t m = (uint8_t)(link_get_selected_mission() + 1);
+                if (m > 5) {
+                    m = 1;
+                }
+                link_set_selected_mission(m);
+                ESP_LOGW(TAG, "短按选题 -> M%d", m);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(20));
