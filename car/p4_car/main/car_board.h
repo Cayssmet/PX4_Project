@@ -549,9 +549,9 @@
 #define LINK_BAUD                   115200
 #define LINK_TIMEOUT_MS             3000    /* 树莓派 1Hz 保活；1.5s 容易误报断链 */
 
-/* 一键启动按键（另一端接 GND 的轻触开关，内部上拉，按下为低）。
- * LINK_KEY_ENABLE=0 时不接按键，改用串口指令 1~6 触发。
+/* 一键启动按键 = 板载 BOOT 键（ESP32-P4 的 GPIO35，按下为低，不用外接）。
+ * 按下就上行一帧 0x10 MISSION_START。
  * ⚠ 不要用「GPIO >= 0」做 #if 判断：GPIO_NUM_NC 是枚举不是宏，预处理器会当成 0。 */
-#define LINK_KEY_ENABLE             0
-#define LINK_KEY_GPIO               GPIO_NUM_15
-#define LINK_KEY_MISSION_ID         2       /* 按键对应的任务号（1 基本 2 发挥 3/4/5 调试） */
+#define LINK_KEY_ENABLE             1
+#define LINK_KEY_GPIO               GPIO_NUM_35    /* 板载 BOOT 键 */
+#define LINK_KEY_MISSION_ID         2               /* 按键发送的任务号（1 基本 2 发挥 3/4/5 调试） */

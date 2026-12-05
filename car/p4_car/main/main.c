@@ -227,13 +227,25 @@ static void key_task(void *arg)
     };
     gpio_config(&io);
 
-    bool last = true;
+    ESP_LOGI(TAG, "一键启动按键就绪：BOOT 键 IO%d（按下上行 MISSION_START id=%d）",
+             LINK_KEY_GPIO, LINK_KEY_MISSION_ID);
+
+    bool down = false;
+    int  stable = 0;
+
     for (;;) {
-        const bool now = gpio_get_level(LINK_KEY_GPIO) != 0;
-        if (last && !now) {
-            link_send_mission_start(LINK_KEY_MISSION_ID);
+        const bool pressed = (gpio_get_level(LINK_KEY_GPIO) == 0);   /* 按下为低 */
+
+        if (pressed == down) {
+            stable = 0;
+        } else if (++stable >= 2) {           /* 连续 2 次采样一致 = 稳定 40ms，消抖 */
+            down = pressed;
+            stable = 0;
+            if (down) {
+                ESP_LOGW(TAG, "BOOT 键按下 -> 上行 MISSION_START id=%d", LINK_KEY_MISSION_ID);
+                link_send_mission_start(LINK_KEY_MISSION_ID);
+            }
         }
-        last = now;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 #else
