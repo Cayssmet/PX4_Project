@@ -1,70 +1,133 @@
-# k230_bridge —— K230 庐山派下视相机桥
+# k230_bridge v2.0.0 —— 树莓派 ↔ K230 视觉桥
 
-## 这个包负责什么 / 不负责什么
+## 1. 这个包负责什么
 
 | | |
 |---|---|
-| **负责** | 从串口读 K230 发来的结构化数据与状态机标志位，转成 ROS 2 话题；并把高度、模式指令下发回去 |
-| **不负责** | 图像处理、红点识别、视觉导航算法 —— **全部在 K230 上用 CanMV 实现，由队友编写** |
-| **不负责** | 灭火包投放机构控制（那是独立的 GPIO/舵机节点） |
+| **负责** | 把 `uav_interfaces/VisionCommand` 编码成 v4 串口/TCP 帧；把 K230 的 `VISION_STATE`/`EVENT`/`STATUS` 解码成 `VisionState`；维护 2 Hz 心跳、10 Hz 飞行状态、模式连发、投放双确认、1 s 断链判定 |
+| **不负责** | 图像处理、火源识别、视觉伺服、电磁铁 GPIO —— 全部在 K230 上（CanMV） |
+| **不负责** | 任务状态机 / 飞控控制 —— 由 `competition_g`、`px4_offboard` 负责 |
 
-一句话：树莓派这边**从不看画面**，只收 K230 已经算好的结论。
+**协议权威文档**：[`docs/protocols/K230_RPI_PROTOCOL_v4.md`](../../../docs/protocols/K230_RPI_PROTOCOL_v4.md)  
+**K230 侧参考实现**：[`k230/k230_proto.py`](../../../k230/k230_proto.py)  
+**队友改造清单**：[`k230/PROTOCOL_V4_TODO.md`](../../../k230/PROTOCOL_V4_TODO.md)
 
-## 为什么这样分工
+## 2. 数据流
 
-赛题要求「一键启动后全程不得人为干预」，所以视觉必须在机上闭环。
-K230 是 RISC-V + KPU 的 AI 相机板，红点检测与视觉循迹在它上面跑最省事，
-树莓派只做「拿到结论 -> 决定飞哪」这一层。
-
-## ★ 协议已定稿：见 `docs/通信协议设计_v1.md`
-
-帧格式、字段、CRC 向量都在那份文档里，**并且有可执行的参考实现**：
-
-```bash
-python3 tools/proto_selftest.py        # 33 项自检，全部通过才算协议实现对了
+```text
+/k230/command  (uav_interfaces/VisionCommand)
+        │
+        ▼
+   bridge_node ── bridge_core（纯逻辑）── transport
+        │                                  ├─ SerialTransport  /dev/k230 (CH340) | /dev/ttyAMA0
+        │                                  ├─ TcpClientTransport
+        │                                  └─ TcpServerTransport
+        ▼
+/k230/fire_state (uav_interfaces/VisionState)
 ```
 
-本包要收发的帧（链路 A）：
+- `protocol.py`：帧编解码、CRC、`StreamParser`、8 条冻结 Hex 向量。
+- `transport.py`：抽象基类 + 串口/TCP 客户端/TCP 服务端。
+- `bridge_core.py`：**不 import rclpy**，纯 Python 状态机，可在笔记本上直接单测。
+- `bridge_node.py`：薄 ROS 2 包装（节点名 `k230_bridge`）。
+- `k230_mock.py`：基于 `k230/k230_proto.py` 的离线模拟器，支持 TCP/串口。
 
-| 方向 | TYPE | 名称 | 频率 |
-|---|---|---|---|
-| Pi → K230 | `0x00` | HEARTBEAT | 5 Hz |
-| Pi → K230 | `0x01` | CMD_MODE（STANDBY/SEARCH/ALIGN/STOP） | 变化时 |
-| Pi → K230 | **`0x03`** | **CMD_SET_HEIGHT** | **10 Hz** |
-| K230 → Pi | `0x81` | VISION_STATE | 30 Hz |
-| K230 → Pi | `0x82` | EVENT | 事件 |
-| K230 → Pi | `0x83` | STATUS | 1 Hz |
+## 3. 编译与运行
 
-### 为什么要下发高度
+```bash
+source /opt/ros/jazzy/setup.bash
+cd ~/ros2_ws
+colcon build --packages-select uav_interfaces k230_bridge
+source install/setup.bash
 
-K230 把**像素**偏差换成**地面 cm** 偏差，公式是 `off_cm = (像素偏差) × 高度 / 像素焦距`。
-**高度错多少，cm 就按同样的比例错多少。**
+# 默认 USB-CH340（udev 按物理 USB 口固定为 /dev/k230）
+ros2 launch k230_bridge k230_bridge.launch.py
 
-以前凌霄飞控不给高度，K230 只能用一个**固定高度**凑；现在树莓派能从飞控拿到高度
-（EKF 的 `dist_bottom` 优先，退而求其次 `LOCAL_POSITION_NED.z` 取负），
-所以由本包以 10 Hz 把高度推给 K230，K230 实时换算并回显它实际用了多少。
+# GPIO UART 备用（/dev/ttyAMA0）
+ros2 launch k230_bridge k230_bridge.launch.py serial_device:=/dev/ttyAMA0
 
-高度失效时**发 `valid=0`**，让 K230 退回固定高度，并在 `VISION_STATE.flags` 置
-`HEIGHT_FIXED`(bit5) —— 此时 `k230_bridge` 应把视觉伺服的增益调小（比例错了，增益不能再大）。
+# TCP 兜底：树莓派监听，K230 连入
+ros2 launch k230_bridge k230_bridge.launch.py transport:=tcp_server tcp_port:=5001
 
-## 串口参数
+# TCP 兜底：K230 当服务端，树莓派连出
+ros2 launch k230_bridge k230_bridge.launch.py transport:=tcp_client tcp_host:=192.168.50.20 tcp_port:=5001
+```
 
-| 项 | 值 |
-|---|---|
-| 设备 | **`/dev/k230`**（USB-CH340，udev 固定）；接 GPIO 时用 `/dev/ttyAMA0` |
-| 波特率 | **115200**，8N1，无流控 |
-| 电平 | **TTL 3.3V**，TX/RX 交叉，**必须共地** |
+参数全表见 `config/k230_bridge.yaml`；节点名必须保持 `k230_bridge`。
 
-★ **设备名必须是 launch 参数**（`serial_device`），因为 K230 现在接 GPIO、之后改 USB-CH340，
-换线时不该改代码。
+## 4. 话题
 
-★★ **两个 CH340 会撞车**：飞控与 K230 都是 `1a86:7523` 且都没有序列号，
-只能靠「插在哪个 USB 口」区分。规则模板与三条操作纪律见协议文档 §9。
+| 方向 | 话题 | 类型 | 说明 |
+| :--- | :--- | :--- | :--- |
+| 订阅 | `/k230/command` | `uav_interfaces/VisionCommand` | `mode`、`height_m`、`field_x/y_m`、`yaw_deg`、`drop_authorized`、`action_id` |
+| 发布 | `/k230/fire_state` | `uav_interfaces/VisionState` | `online`、`found`、`confirmed`、`aligned`、`dropped`、`off_x/y_m`、`height_m`、`flags` |
 
-## 状态
+- 断链 > `link_timeout_s`（默认 1.0 s）→ 发布 `online=False`，之后每 1 s 重复一次。
+- `height_m` 为 `NaN`/≤0/超范围 → `CMD_FLIGHT_STATE.height_valid=0`，K230 退回 180 cm 并置 `FLAG_HEIGHT_FIXED`。
+- **投放**：只有 `drop_authorized=True` 的上升沿或 `action_id` 变化才连发 3 帧 `CMD_DROP`；同一 `action_id` 不会重复触发。K230 仍会二次校验双魔数 + `mode==DROP` + 未投放。
 
-- v0.1.0：只有目录骨架，没有节点代码。
-- 协议已在 `docs/通信协议设计_v1.md` 冻结为 v1（Q1–Q4 已答，Q5–Q7 待定）。
-- 下一步：写 `k230_bridge_node.cpp`（或先用 Python 验证），把消息定义加进 `uav_interfaces`。
-- 接上硬件后**第一件事**是跑 `python3 tools/k230_rate_probe.py --dev /dev/k230`，
-  用实测帧率决定视觉伺服用「连续修正」还是「到位→停→再测」。
+## 5. 离线模拟器
+
+### 5.1 TCP 本机闭环（推荐）
+
+```bash
+# 终端 A：桥节点监听
+ros2 launch k230_bridge k230_bridge.launch.py transport:=tcp_server tcp_port:=5001
+
+# 终端 B：模拟器连入（25 Hz 视觉，目标已对准）
+ros2 run k230_bridge k230_mock --transport tcp_client --port 5001 --aligned
+
+# 终端 C：看状态
+ros2 topic echo /k230/fire_state
+
+# 终端 D：授权投放
+ros2 topic pub --once /k230/command uav_interfaces/msg/VisionCommand \
+"{mode: 4, height_m: 1.0, field_x_m: 1.2, field_y_m: 0.8, yaw_deg: 0.0, drop_authorized: true, action_id: 1}"
+```
+
+预期：模拟器 `drop_count=1`，`/k230/fire_state.dropped=true`，桥节点 `drop_done` 统计 +1（模拟器连发 3 帧事件，桥按事件去重只计一次）。
+
+### 5.2 串口模拟
+
+```bash
+# K230 侧模拟器接 USB-TTL；树莓派侧用真实 UART
+ros2 run k230_bridge k230_mock --transport serial --device /dev/ttyUSB0 --aligned
+```
+
+### 5.3 模拟器选项
+
+| 参数 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `--transport` | `tcp_client` | `serial` / `tcp_client` / `tcp_server` |
+| `--aligned` | off | 目标始终在画面中心，便于测投放 |
+| `--no-fire` | off | 关闭火源目标 |
+| `--no-pad` | off | 关闭 LAND 起降垫目标 |
+| `--mode` | `2` | 初始模式（2=PATROL） |
+| `--fps` | `25` | VISION_STATE 频率（20–30） |
+| `--self-drop` | off | 仅台架；仍必须收到合法 `CMD_DROP` |
+| `--proto-path` | 自动查找 | 指定 `k230/k230_proto.py` |
+
+## 6. 测试
+
+```bash
+cd ~/ros2_ws/src/perception/k230_bridge
+python3 -m pytest test -q
+```
+
+覆盖：
+
+- CRC 标准检查值 `0x29B1` 与仓库既有向量 `0x2E0E`；
+- 8 条冻结 Hex 向量与协议文档逐字节一致；
+- 分片、粘包、假帧头、坏 CRC、坏 VER、超长 LEN 的单字节重同步；
+- `k230_proto.py` ↔ `protocol.py` 双向逐字节互通；
+- `cam_to_flu` 0/90/180/270°；
+- 投放 5 种拒绝场景（坏魔数/错模式/已投放/重复 action_id/硬件故障）；
+- 2 Hz/10 Hz 节拍、模式连发 2 帧、投放 3 帧去重、1 s 断链；
+- TCP 回环端到端（`BridgeCore` ↔ `k230_mock`）。
+
+## 7. 安全边界
+
+- 本包**不**解析图像，也不直接驱动电磁铁；投放动作最终由 K230 执行。
+- K230 默认 `BENCH_SELF_DROP=False`，没有树莓派授权绝不投放。
+- 断链、高度无效、CRC 错误都不会触发投放；电磁铁保持吸合。
+- 地面测试一律拆桨；电磁铁测试用假负载。

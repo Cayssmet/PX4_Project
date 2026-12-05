@@ -1,0 +1,45 @@
+# k230_bridge v4 桥接节点参数（树莓派 ↔ K230 视觉链路）
+#
+# ★ 节点名 k230_bridge 是代码里定死的（bridge_node.py 的 Node 构造参数），
+#   这里改名了就加载不上，会静默用默认值。
+k230_bridge:
+  ros__parameters:
+    # serial：USB-CH340 /dev/k230（默认，udev 按物理 USB 口固定）或 GPIO /dev/ttyAMA0
+    # tcp_client：连接 K230 的 TCP 服务端（WiFi 兜底 / 本机 mock）
+    # tcp_server：树莓派监听，K230 主动连入（本机闭环测试也用它）
+    transport: serial
+    serial_device: /dev/k230
+    baudrate: 115200
+
+    tcp_host: 127.0.0.1
+    tcp_port: 5001
+    tcp_listen_host: 0.0.0.0
+
+    command_topic: /k230/command
+    vision_topic: /k230/fire_state
+
+    # 超过这么久没收到 K230 任何合法帧 -> VisionState(online=false)
+    link_timeout_s: 1.0
+    # 下行周期
+    heartbeat_hz: 2.0
+    flight_state_hz: 10.0
+    # 串口/TCP 轮询周期（毫秒）；越小延迟越低，10 ms 足够
+    poll_period_ms: 10
+
+    # K230 每个事件连发 3 次（间隔 50 ms），这里按 (event, action_id, detail)
+    # 在窗口内只统计一次
+    event_dedup_s: 1.0
+
+    # CMD_DROP / CMD_RESET_PAYLOAD 连发次数（可靠性）
+    drop_burst_count: 3
+    reset_burst_count: 3
+
+    # CMD_FLIGHT_STATE.height_valid 的 bit1：高度是否来自激光测距
+    # 本节点只从 VisionCommand.height_m 拿高度，不知道来源，默认 false
+    height_from_range: false
+
+    # 断链后 online=false 的重复发布周期；链路恢复后由 20–30 Hz
+    # VISION_STATE 自然刷新
+    offline_publish_period_s: 1.0
+    # 串口打开失败 / TCP 断开后的重连周期
+    reopen_period_s: 2.0
