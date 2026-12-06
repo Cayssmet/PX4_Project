@@ -62,23 +62,6 @@ offboard_test_node:
     health_loss_timeout_s: 1.0
 
     # ================================================================
-    # M1 基本部分（18 dm 蛇形全覆盖巡逻 + 返航降落 H）
-    # ================================================================
-    # 赛题硬指标：巡逻高度 18 dm = 1.8 m；M3/M4 仍使用上方 takeoff_alt_m (1.2 m)。
-    patrol_alt_m: 1.8
-    # 蛇形拐点短停时间（s，防切弯漏格；直飞中点不顿停）。
-    patrol_dwell_sec: 0.5
-    # 返航回起降区 H 中心后稳停时间（s），稳停后再 CMD_LAND。
-    patrol_home_dwell_sec: 2.0
-    # M1 爬升到 1.8 m 与单段航线超时（s）。
-    patrol_takeoff_timeout_s: 20.0
-    patrol_waypoint_timeout_s: 30.0
-    # 起飞点 H 在 48×40 dm 场地中的中心偏置（m）与矩形场地围栏外扩余量（m）。
-    patrol_origin_x_m: 0.35
-    patrol_origin_y_m: 0.35
-    patrol_geofence_margin_m: 0.35
-
-    # ================================================================
     # 坐标系
     # ================================================================
     # 必须与 map_coordinate_node / position_pid_controller 的 map_frame 一致。
