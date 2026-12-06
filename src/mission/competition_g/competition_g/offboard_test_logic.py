@@ -52,17 +52,20 @@ FLAG_FIRE_FOUND = 4
 FLAG_DROPPED = 8
 FLAG_MANUAL_OVERRIDE = 16
 
+MODE_PATROL_M1 = "patrol_m1"
 MODE_HOVER = "hover"
 MODE_LINE = "line"
 MODE_BOX = "box"
-SUPPORTED_MODES = (MODE_HOVER, MODE_LINE, MODE_BOX)
+SUPPORTED_MODES = (MODE_PATROL_M1, MODE_HOVER, MODE_LINE, MODE_BOX)
 
-# CarCommand.mission_id -> 验证模式（1/2/5 属于完整任务，不在此节点处理）
+# CarCommand.mission_id -> 执行模式（2/5 发挥部分视觉投放后续接入）
 MISSION_ID_TO_MODE = {
+    1: MODE_PATROL_M1,
     3: MODE_HOVER,
     4: MODE_BOX,
 }
 MODE_TO_MISSION_ID = {
+    MODE_PATROL_M1: 1,
     MODE_HOVER: 3,
     MODE_LINE: 0,
     MODE_BOX: 4,
@@ -187,6 +190,18 @@ class OffboardTestStateMachine:
         waypoint_timeout_s: float = 20.0,
         health_loss_timeout_s: float = 1.0,
         start_delay_s: float = 3.0,
+        patrol_alt_m: float = 1.8,
+        patrol_dwell_sec: float = 0.5,
+        patrol_home_dwell_sec: float = 2.0,
+        patrol_takeoff_timeout_s: float = 20.0,
+        patrol_waypoint_timeout_s: float = 30.0,
+        patrol_origin_x_m: float = 0.35,
+        patrol_origin_y_m: float = 0.35,
+        patrol_field_x_min_m: float = 0.0,
+        patrol_field_x_max_m: float = 4.8,
+        patrol_field_y_min_m: float = 0.0,
+        patrol_field_y_max_m: float = 4.0,
+        patrol_geofence_margin_m: float = 0.35,
     ) -> None:
         self.mode = str(mode).strip().lower()
         if self.mode not in SUPPORTED_MODES:
@@ -218,12 +233,35 @@ class OffboardTestStateMachine:
             health_loss_timeout_s, "health_loss_timeout_s"
         )
         self.start_delay_s = _require_non_negative(start_delay_s, "start_delay_s")
+        self.patrol_alt_m = _require_positive(patrol_alt_m, "patrol_alt_m")
+        self.patrol_dwell_sec = _require_non_negative(
+            patrol_dwell_sec, "patrol_dwell_sec"
+        )
+        self.patrol_home_dwell_sec = _require_non_negative(
+            patrol_home_dwell_sec, "patrol_home_dwell_sec"
+        )
+        self.patrol_takeoff_timeout_s = _require_positive(
+            patrol_takeoff_timeout_s, "patrol_takeoff_timeout_s"
+        )
+        self.patrol_waypoint_timeout_s = _require_positive(
+            patrol_waypoint_timeout_s, "patrol_waypoint_timeout_s"
+        )
+        self.patrol_origin_x_m = _require_time(patrol_origin_x_m)
+        self.patrol_origin_y_m = _require_time(patrol_origin_y_m)
+        self.patrol_field_x_min_m = _require_time(patrol_field_x_min_m)
+        self.patrol_field_x_max_m = _require_time(patrol_field_x_max_m)
+        self.patrol_field_y_min_m = _require_time(patrol_field_y_min_m)
+        self.patrol_field_y_max_m = _require_time(patrol_field_y_max_m)
+        self.patrol_geofence_margin_m = _require_non_negative(
+            patrol_geofence_margin_m, "patrol_geofence_margin_m"
+        )
 
         self.phase = Phase.IDLE
         self.origin_x = 0.0
         self.origin_y = 0.0
         self.abort_reason = ""
         self._waypoints: list[tuple[float, float, float]] = []
+        self._return_start_index: int | None = None
         self._waypoint_index = 0
         self._phase_start = 0.0
         self._dwell_since: float | None = None
@@ -254,6 +292,25 @@ class OffboardTestStateMachine:
     def total_waypoints(self) -> int:
         return len(self._waypoints)
 
+    @property
+    def active_takeoff_alt_m(self) -> float:
+        """M1 基本部分固定起飞 18 dm (patrol_alt_m)，调试模式维持 takeoff_alt_m。"""
+        if self.mode == MODE_PATROL_M1:
+            return self.patrol_alt_m
+        return self.takeoff_alt_m
+
+    @property
+    def active_takeoff_timeout_s(self) -> float:
+        if self.mode == MODE_PATROL_M1:
+            return self.patrol_takeoff_timeout_s
+        return self.takeoff_timeout_s
+
+    @property
+    def active_waypoint_timeout_s(self) -> float:
+        if self.mode == MODE_PATROL_M1:
+            return self.patrol_waypoint_timeout_s
+        return self.waypoint_timeout_s
+
     # ------------------------------------------------------------------
     # 启动
     # ------------------------------------------------------------------
@@ -282,11 +339,11 @@ class OffboardTestStateMachine:
         return True, ""
 
     def set_mode(self, mode: str) -> bool:
-        """仅允许在 IDLE 改模式；运行中返回 False。"""
+        """仅允许在 IDLE 或已完成落地 (DONE) 后改模式；运行中与 ABORTED 均拒绝。"""
         normalized = str(mode).strip().lower()
         if normalized not in SUPPORTED_MODES:
             raise ValueError(f"不支持的 test_mode: {mode!r}")
-        if self.phase is not Phase.IDLE:
+        if self.phase not in (Phase.IDLE, Phase.DONE):
             return False
         self.mode = normalized
         return True
@@ -295,8 +352,8 @@ class OffboardTestStateMachine:
               now_s: float) -> tuple[bool, str]:
         """通过门控后锁存起飞点，进入 PREARM。"""
         now = _require_time(now_s)
-        if self.phase is not Phase.IDLE:
-            return False, f"状态机不在 IDLE（当前 {self.phase.value}），不能重复启动"
+        if self.phase not in (Phase.IDLE, Phase.DONE):
+            return False, f"状态机不在 IDLE/DONE（当前 {self.phase.value}），不能重复启动"
         ok, reason = self.evaluate_gate(status, pose)
         if not ok:
             return False, reason
@@ -363,7 +420,7 @@ class OffboardTestStateMachine:
                 self._prearm_sent = True
                 self._phase_start = now
                 self._pending_command = CMD_PREARM_STREAM
-                self._pending_altitude = self.takeoff_alt_m
+                self._pending_altitude = self.active_takeoff_alt_m
             elif now - self._phase_start >= self.prearm_sec:
                 self._set_phase(
                     Phase.WAIT_OFFBOARD,
@@ -406,14 +463,14 @@ class OffboardTestStateMachine:
         elif self.phase is Phase.TAKEOFF:
             setpoint = (self.origin_x, self.origin_y)
             issue = self._airborne_safety_issue(
-                status, pose, now, self.takeoff_timeout_s
+                status, pose, now, self.active_takeoff_timeout_s
             )
             if issue is not None:
                 self._enter_landing(now, issue)
             elif (
                 status.height_valid
                 and math.isfinite(status.current_height)
-                and abs(status.current_height - self.takeoff_alt_m) <= self.alt_tol_m
+                and abs(status.current_height - self.active_takeoff_alt_m) <= self.alt_tol_m
             ):
                 if self._alt_hold_since is None:
                     self._alt_hold_since = now
@@ -434,7 +491,7 @@ class OffboardTestStateMachine:
             wx, wy, dwell = self._waypoints[self._waypoint_index]
             setpoint = (wx, wy)
             issue = self._airborne_safety_issue(
-                status, pose, now, self.waypoint_timeout_s
+                status, pose, now, self.active_waypoint_timeout_s
             )
             if issue is not None:
                 self._enter_landing(now, issue)
@@ -491,9 +548,17 @@ class OffboardTestStateMachine:
         event = self._pending_event
         self._pending_event = ""
 
+        mission_state = PHASE_TO_MISSION_STATE[self.phase]
+        if (
+            self.phase is Phase.WAYPOINT
+            and self._return_start_index is not None
+            and self._waypoint_index >= self._return_start_index
+        ):
+            mission_state = STATE_RETURN_HOME
+
         return StepResult(
             phase=self.phase,
-            mission_state=PHASE_TO_MISSION_STATE[self.phase],
+            mission_state=mission_state,
             flight_command=command,
             target_altitude_m=altitude,
             setpoint=setpoint,
@@ -504,6 +569,34 @@ class OffboardTestStateMachine:
     # 内部辅助
     # ------------------------------------------------------------------
     def _build_waypoints(self) -> list[tuple[float, float, float]]:
+        self._return_start_index = None
+        if self.mode == MODE_PATROL_M1:
+            # 2023 电赛 G 题基本部分：48×40 dm 场地，5 条蛇形横线 y=4/12/20/28/36 dm，
+            # 每条横线 x=4..44 dm（加中点 24 dm 保证单段 <= 2.65 m），最后返航回 H (3.5, 3.5) dm。
+            ox = self.patrol_origin_x_m
+            oy = self.patrol_origin_y_m
+            turn_dwell = self.patrol_dwell_sec
+            field_pts: list[tuple[float, float, float]] = [
+                (ox, oy, 1.0),
+            ]
+            lanes_y = (0.40, 1.20, 2.00, 2.80, 3.60)
+            for idx, lane_y in enumerate(lanes_y):
+                if idx % 2 == 0:
+                    xs = (0.40, 2.40, 4.40)
+                else:
+                    xs = (4.40, 2.40, 0.40)
+                field_pts.append((xs[0], lane_y, 0.3 if idx == 0 else turn_dwell))
+                field_pts.append((xs[1], lane_y, 0.0))
+                field_pts.append((xs[2], lane_y, turn_dwell))
+            # 返航段：中点过渡 -> 起降块 H 中心稳停后降落
+            self._return_start_index = len(field_pts)
+            field_pts.append((2.40, 2.00, 0.0))
+            field_pts.append((ox, oy, self.patrol_home_dwell_sec))
+            return [
+                (self.origin_x + (fx - ox), self.origin_y + (fy - oy), dwell)
+                for fx, fy, dwell in field_pts
+            ]
+
         distance = self.box_size_m
         if self.mode == MODE_HOVER:
             offsets = [(0.0, 0.0, self.hover_sec)]
@@ -563,14 +656,30 @@ class OffboardTestStateMachine:
     ) -> str | None:
         """空中异常判定：电子围栏 / 单阶段超时 / 健康状态持续丢失。"""
         if pose.valid and math.isfinite(pose.x) and math.isfinite(pose.y):
-            distance = math.hypot(
-                pose.x - self.origin_x, pose.y - self.origin_y
-            )
-            if distance > self.geofence_radius_m:
-                return (
-                    f"距起飞点 {distance:.2f} m 超过电子围栏 "
-                    f"{self.geofence_radius_m:.2f} m"
+            if self.mode == MODE_PATROL_M1:
+                fx = self.patrol_origin_x_m + (pose.x - self.origin_x)
+                fy = self.patrol_origin_y_m + (pose.y - self.origin_y)
+                m = self.patrol_geofence_margin_m
+                if (
+                    fx < self.patrol_field_x_min_m - m
+                    or fx > self.patrol_field_x_max_m + m
+                    or fy < self.patrol_field_y_min_m - m
+                    or fy > self.patrol_field_y_max_m + m
+                ):
+                    return (
+                        f"场地坐标 ({fx:.2f}, {fy:.2f}) m 超出 M1 场地围栏 "
+                        f"[{self.patrol_field_x_min_m - m:.2f}, {self.patrol_field_x_max_m + m:.2f}]×"
+                        f"[{self.patrol_field_y_min_m - m:.2f}, {self.patrol_field_y_max_m + m:.2f}] m"
+                    )
+            else:
+                distance = math.hypot(
+                    pose.x - self.origin_x, pose.y - self.origin_y
                 )
+                if distance > self.geofence_radius_m:
+                    return (
+                        f"距起飞点 {distance:.2f} m 超过电子围栏 "
+                        f"{self.geofence_radius_m:.2f} m"
+                    )
 
         if now - self._phase_start > phase_timeout_s:
             return f"单阶段超时（>{phase_timeout_s:.1f} s）"

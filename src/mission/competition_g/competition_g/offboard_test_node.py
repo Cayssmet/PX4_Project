@@ -84,6 +84,14 @@ class OffboardTestNode(Node):
         self.declare_parameter("waypoint_timeout_s", 20.0)
         self.declare_parameter("health_loss_timeout_s", 1.0)
         self.declare_parameter("map_frame", "odom")
+        self.declare_parameter("patrol_alt_m", 1.8)
+        self.declare_parameter("patrol_dwell_sec", 0.5)
+        self.declare_parameter("patrol_home_dwell_sec", 2.0)
+        self.declare_parameter("patrol_takeoff_timeout_s", 20.0)
+        self.declare_parameter("patrol_waypoint_timeout_s", 30.0)
+        self.declare_parameter("patrol_origin_x_m", 0.35)
+        self.declare_parameter("patrol_origin_y_m", 0.35)
+        self.declare_parameter("patrol_geofence_margin_m", 0.35)
 
         self._map_frame = str(self._param("map_frame"))
         self._auto_start = bool(self._param("auto_start"))
@@ -106,6 +114,20 @@ class OffboardTestNode(Node):
             waypoint_timeout_s=float(self._param("waypoint_timeout_s")),
             health_loss_timeout_s=float(self._param("health_loss_timeout_s")),
             start_delay_s=float(self._param("start_delay_s")),
+            patrol_alt_m=float(self._param("patrol_alt_m")),
+            patrol_dwell_sec=float(self._param("patrol_dwell_sec")),
+            patrol_home_dwell_sec=float(self._param("patrol_home_dwell_sec")),
+            patrol_takeoff_timeout_s=float(
+                self._param("patrol_takeoff_timeout_s")
+            ),
+            patrol_waypoint_timeout_s=float(
+                self._param("patrol_waypoint_timeout_s")
+            ),
+            patrol_origin_x_m=float(self._param("patrol_origin_x_m")),
+            patrol_origin_y_m=float(self._param("patrol_origin_y_m")),
+            patrol_geofence_margin_m=float(
+                self._param("patrol_geofence_margin_m")
+            ),
         )
 
         self._status = FlightStatusSnapshot()
@@ -232,7 +254,7 @@ class OffboardTestNode(Node):
         mode = mission_mode_from_id(message.mission_id)
         if mode is None:
             self.get_logger().info(
-                "忽略 CarCommand mission_id=%d（本节点只处理 3=hover、4=box）"
+                "忽略 CarCommand mission_id=%d（本节点支持 1=patrol_m1、3=hover、4=box）"
                 % int(message.mission_id)
             )
             return

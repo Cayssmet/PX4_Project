@@ -25,6 +25,7 @@ from competition_g.offboard_test_logic import (
     STATE_IDLE,
     STATE_LANDING,
     STATE_PATROL,
+    STATE_RETURN_HOME,
     STATE_TAKEOFF,
     mission_mode_from_id,
 )
@@ -559,9 +560,10 @@ def test_dwell_resets_when_leaving_waypoint():
 # CarCommand 映射与模式设置
 # ---------------------------------------------------------------------------
 def test_mission_id_mapping_and_unknown_options():
+    assert mission_mode_from_id(1) == "patrol_m1"
     assert mission_mode_from_id(3) == "hover"
     assert mission_mode_from_id(4) == "box"
-    for unknown in (0, 1, 2, 5, 6, 255, None, "x"):
+    for unknown in (0, 2, 5, 6, 255, None, "x"):
         assert mission_mode_from_id(unknown) is None
 
 
@@ -586,3 +588,106 @@ def test_invalid_mode_and_parameters_rejected():
         new_logic(geofence_radius_m=-1.0)
     with pytest.raises(ValueError):
         new_logic(health_loss_timeout_s=0.0)
+
+
+def test_patrol_m1_full_serpentine_altitude_and_return_home():
+    """M1 基本部分：1.8 m 起飞 -> 5 行 30 格蛇形全覆盖 -> 返航 H 点降落上锁。"""
+    logic = new_logic(mode="patrol_m1")
+    assert logic.mission_id == 1
+    assert logic.active_takeoff_alt_m == pytest.approx(1.8)
+
+    status = make_status()
+    pose = make_pose(0.0, 0.0)
+    assert logic.start(status, pose, 0.0)[0] is True
+    # 1(起飞稳停) + 5*3(5 行蛇形含中点) + 2(返航中点 + H 点) = 18 个航点
+    assert logic.total_waypoints == 18
+
+    # PREARM 下发的必须是 1.80 m
+    res = logic.step(status, pose, False, 0.0)
+    assert res.flight_command == CMD_PREARM_STREAM
+    assert res.target_altitude_m == pytest.approx(1.8)
+
+    # 切 Offboard -> 解锁 -> 爬升至 1.8 m
+    res = logic.step(status, pose, False, 1.5)
+    assert res.flight_command == CMD_SET_OFFBOARD
+    status.in_offboard = True
+    res = logic.step(status, pose, False, 1.6)
+    assert res.flight_command == CMD_ARM
+    status.armed = True
+    status.landed = False
+    status.airborne = True
+    res = logic.step(status, pose, False, 1.7)
+    assert res.phase is Phase.TAKEOFF
+
+    # 仅到 1.2 m 时不应进入 WAYPOINT（必须达到 1.8 m ± 0.15 m）
+    status.current_height = 1.2
+    res = logic.step(status, pose, False, 4.0)
+    assert res.phase is Phase.TAKEOFF
+
+    status.current_height = 1.8
+    logic.step(status, pose, False, 5.0)
+    res = logic.step(status, pose, False, 6.0)
+    assert res.phase is Phase.WAYPOINT
+    assert res.mission_state == STATE_PATROL
+
+    # 逐点走完 18 个航点，校验最远角 (4.05, 3.25) 在 M1 矩形围栏内不会触发降落，
+    # 且最后 2 段报告 STATE_RETURN_HOME
+    t = 6.5
+    saw_far_corner = False
+    saw_return_home = False
+    for _ in range(18):
+        assert logic.phase is Phase.WAYPOINT
+        wx, wy = res.setpoint
+        if wx > 4.0 and wy > 3.2:
+            saw_far_corner = True
+        if res.mission_state == STATE_RETURN_HOME:
+            saw_return_home = True
+        pose = make_pose(wx, wy)
+        logic.step(status, pose, False, t)
+        t += 2.1  # 覆盖最长 2.0 s 的 H 点稳停
+        res = logic.step(status, pose, False, t)
+        t += 0.5
+
+    assert saw_far_corner is True
+    assert saw_return_home is True
+    assert res.phase is Phase.LANDING
+    assert res.flight_command == CMD_LAND
+
+    # 落地确认 -> 上锁 -> DONE，且 DONE 后允许再次切模式重新启动
+    status.landed = True
+    status.airborne = False
+    logic.step(status, pose, False, t)
+    res = logic.step(status, pose, False, t + 1.0)
+    assert res.flight_command == CMD_DISARM
+    status.armed = False
+    res = logic.step(status, pose, False, t + 1.1)
+    assert res.phase is Phase.DONE
+
+    assert logic.set_mode("hover") is True
+    status.in_offboard = False
+    assert logic.start(status, pose, t + 2.0)[0] is True
+
+
+def test_patrol_m1_rectangular_geofence_triggers_land():
+    """M1 超出 4.8x4.0 m 场地 + 0.35 m 余量时，立即触发安全降落。"""
+    logic = new_logic(mode="patrol_m1")
+    status = make_status()
+    pose = make_pose(0.0, 0.0)
+    assert logic.start(status, pose, 0.0)[0] is True
+    logic.step(status, pose, False, 0.0)
+    logic.step(status, pose, False, 1.5)
+    status.in_offboard = True
+    logic.step(status, pose, False, 1.6)
+    status.armed = True
+    status.landed = False
+    status.airborne = True
+    status.current_height = 1.8
+    logic.step(status, pose, False, 1.7)
+    logic.step(status, pose, False, 2.0)
+    res = logic.step(status, pose, False, 3.0)
+    assert res.phase is Phase.WAYPOINT
+
+    # 场地 x = 0.35 + 4.90 = 5.25 > 4.80 + 0.35 (5.15) -> 越界降落
+    res = logic.step(status, make_pose(4.90, 1.0), False, 3.5)
+    assert res.phase is Phase.LANDING
+    assert res.flight_command == CMD_LAND
